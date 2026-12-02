@@ -1,0 +1,20 @@
+name: SWU daily status
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 13 * * *" # 21:00 Asia/Shanghai
+
+permissions:
+  contents: read
+
+jobs:
+  status:
+    # Register a private, trusted runner with this label. Its operating-system
+    # account must own the swu installation and the local status directory.
+    runs-on: [self-hosted, swu-status]
+    timeout-minutes: 2
+    env:
+      SWU_PROBE_ONLY: "1"
+    steps:
+      - name: Read the local Shanghai daily status
+        run: swu checkin status

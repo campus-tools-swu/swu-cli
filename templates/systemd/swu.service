@@ -1,0 +1,6 @@
+[Unit]
+Description=SWU daily check-in status
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/swu checkin status
+Environment=SWU_PROBE_ONLY=1

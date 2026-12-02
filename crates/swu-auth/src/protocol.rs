@@ -1,0 +1,364 @@
+use crate::{Result, changed, page_changed};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use scraper::{ElementRef, Html, Selector};
+use std::collections::BTreeMap;
+use url::Url;
+
+pub(crate) const ENTRY: &str = "/cas/oauth/login/SWU_CAS2_FEDERAL";
+pub(crate) const OF_CALLBACK: &str = "/cas/oauth/callback/SWU_CAS2_FEDERAL";
+pub(crate) const RETURN: &str = "/gateway/fighter-middle/api/integrate/uaap/cas/resolve-cas-return";
+pub(crate) const EXCHANGE: &str = "/gateway/fighter-middle/api/integrate/uaap/cas/exchange-token";
+pub(crate) const JW_ENTRY: &str = "/sso/zllogin";
+pub(crate) const JW_HOME: &str = "/jwglxt/xtgl/index_initMenu.html";
+pub(crate) const JW_PROFILE: &str = "/jwglxt/xsxxxggl/xsxxwh_cxCkDgxsxx.html";
+pub(crate) const CAS_LOGIN: &str = "/cas/login";
+pub(crate) const CAS_AUTH: &str = "/cas/oauth2.0/authorize";
+pub(crate) const CAS_CALLBACK: &str = "/cas/oauth2.0/callbackAuthorize";
+pub(crate) const AUTHORIZE: &str = "/am/oauth2/authorize";
+pub(crate) const LOGIN: &str = "/am/UI/Login";
+pub(crate) const IMAGE: &str = "/am/validate.code";
+pub(crate) type Fields = BTreeMap<String, String>;
+pub(crate) fn params(url: &Url) -> Result<Fields> {
+    let mut result = Fields::new();
+    for (k, v) in url.query_pairs() {
+        if result.insert(k.into_owned(), v.into_owned()).is_some() {
+            return Err(changed());
+        }
+    }
+    Ok(result)
+}
+pub(crate) fn required<'a>(q: &'a Fields, key: &str) -> Result<&'a str> {
+    q.get(key)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(changed)
+}
+pub(crate) struct Sites {
+    pub idm: Url,
+    pub cas: Url,
+    pub of: Url,
+    pub jw: Url,
+}
+impl Sites {
+    pub fn official() -> Result<Self> {
+        let parse = |s| Url::parse(s).map_err(|_| changed());
+        Ok(Self {
+            idm: parse("https://idm.swu.edu.cn")?,
+            cas: parse("https://uaaap.swu.edu.cn")?,
+            of: parse("https://of.swu.edu.cn")?,
+            jw: parse("https://jw.swu.edu.cn")?,
+        })
+    }
+    pub fn normalize(&self, mut u: Url) -> Result<Url> {
+        if u.scheme() == "http"
+            && u.host_str() == Some("idm.swu.edu.cn")
+            && u.port().is_none()
+            && matches!(u.path(), LOGIN | AUTHORIZE)
+        {
+            u.set_scheme("https").map_err(|_| changed())?;
+        }
+        if !u.username().is_empty()
+            || u.password().is_some()
+            || ![&self.idm, &self.cas, &self.of, &self.jw]
+                .iter()
+                .any(|base| base.origin() == u.origin())
+        {
+            return Err(changed());
+        }
+        params(&u)?;
+        Ok(u)
+    }
+    pub fn matches(&self, u: &Url, site: &Url, path: &str) -> bool {
+        u.origin() == site.origin()
+            && u.path() == path
+            && u.username().is_empty()
+            && u.password().is_none()
+    }
+    pub fn check(&self, u: &Url, site: &Url, path: &str) -> Result<()> {
+        if self.matches(u, site, path) && u.fragment().is_none() {
+            Ok(())
+        } else {
+            Err(changed())
+        }
+    }
+}
+pub(crate) fn at(site: &Url, path: &str) -> Url {
+    let mut url = site.clone();
+    url.set_path(path);
+    url
+}
+pub(crate) fn exact_goto(sites: &Sites, raw: &str, expected: &Url) -> Result<()> {
+    let actual = sites.normalize(Url::parse(raw).map_err(|_| changed())?)?;
+    sites.check(&actual, &sites.idm, AUTHORIZE)?;
+    if params(&actual)? != params(expected)? {
+        return Err(changed());
+    }
+    Ok(())
+}
+pub(crate) struct Form {
+    pub fields: Fields,
+    pub random: String,
+}
+fn one<'a>(doc: &'a Html, selector: &str) -> Result<ElementRef<'a>> {
+    let selector = Selector::parse(selector).map_err(|_| page_changed())?;
+    let mut matches = doc.select(&selector);
+    let item = matches.next().ok_or_else(page_changed)?;
+    if matches.next().is_some() {
+        return Err(page_changed());
+    }
+    Ok(item)
+}
+pub(crate) fn login_form(sites: &Sites, page: &Url, html: &str, authorize: &Url) -> Result<Form> {
+    let doc = Html::parse_document(html);
+    let unique = one(&doc, "form[name=Login]")?;
+    let form = unique.value();
+    if !form
+        .attr("method")
+        .is_some_and(|s| s.eq_ignore_ascii_case("post"))
+    {
+        return Err(page_changed());
+    }
+    let exact = |s: Option<&str>, path: &str| -> Result<()> {
+        let u = page
+            .join(s.ok_or_else(page_changed)?)
+            .map_err(|_| page_changed())?;
+        sites.check(&u, &sites.idm, path)?;
+        if u.query().is_some() {
+            return Err(page_changed());
+        }
+        Ok(())
+    };
+    exact(form.attr("action"), LOGIN)?;
+    exact(one(&doc, "img#kaptchaImage")?.attr("src"), IMAGE)?;
+    let random = one(&doc, "input#codeRandom")?
+        .attr("value")
+        .filter(|s| s.len() == 24 && s.is_ascii())
+        .ok_or_else(page_changed)?
+        .to_owned();
+    let selector = Selector::parse("input[name]").map_err(|_| page_changed())?;
+    let mut fields = Fields::new();
+    for input in unique.select(&selector) {
+        let name = input.attr("name").ok_or_else(page_changed)?;
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+            || !input
+                .attr("type")
+                .is_some_and(|s| s.eq_ignore_ascii_case("hidden"))
+            || fields
+                .insert(name.into(), input.attr("value").unwrap_or("").to_owned())
+                .is_some()
+        {
+            return Err(page_changed());
+        }
+    }
+    if ![
+        "IDToken1",
+        "IDToken2",
+        "IDToken3",
+        "goto",
+        "gotoOnFail",
+        "SunQueryParamsString",
+        "encoded",
+        "validateCode",
+        "gx_charset",
+    ]
+    .iter()
+    .all(|k| fields.contains_key(*k))
+        || required(&fields, "encoded")? != "true"
+        || required(&fields, "SunQueryParamsString")?.is_empty()
+    {
+        return Err(page_changed());
+    }
+    let encoded = STANDARD
+        .decode(required(&fields, "goto")?)
+        .map_err(|_| page_changed())?;
+    exact_goto(
+        sites,
+        std::str::from_utf8(&encoded).map_err(|_| page_changed())?,
+        authorize,
+    )?;
+    Ok(Form { fields, random })
+}
+pub(crate) fn of_authorize(sites: &Sites, u: Url) -> Result<(Url, String)> {
+    sites.check(&u, &sites.cas, CAS_AUTH)?;
+    let mut q = params(&u)?;
+    if q.len() != 5 || required(&q, "response_type")? != "code" {
+        return Err(changed());
+    }
+    required(&q, "client_id")?;
+    required(&q, "scope")?;
+    let state = required(&q, "state")?.to_owned();
+    if !(16..=512).contains(&state.len())
+        || !state
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c))
+    {
+        return Err(changed());
+    }
+    let callback = Url::parse(required(&q, "redirect_uri")?).map_err(|_| changed())?;
+    if callback != at(&sites.of, OF_CALLBACK) {
+        return Err(changed());
+    }
+    // Preserve original order/encoding if the callback is already canonical.
+    if q["redirect_uri"] == callback.as_str() {
+        return Ok((u, state));
+    }
+    q.insert("redirect_uri".into(), callback.to_string());
+    let mut clean = u;
+    let pairs: Vec<_> = clean.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    clean
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(pairs.iter().map(|k| (k, &q[k])));
+    Ok((clean, state))
+}
+pub(crate) fn authorize_url(sites: &Sites, mut cas: Url) -> Url {
+    cas.query_pairs_mut().append_pair("federalEnable", "true");
+    let mut auth = at(&sites.idm, AUTHORIZE);
+    auth.query_pairs_mut().extend_pairs([
+        ("service", "initService"),
+        ("response_type", "code"),
+        ("client_id", "7c1zokoljl9bbiho6yuo"),
+        ("scope", "uid cn userIdCode"),
+        ("redirect_uri", cas.as_str()),
+        ("decision", "Allow"),
+    ]);
+    auth
+}
+pub(crate) fn issued_ticket(sites: &Sites, u: &Url) -> Result<String> {
+    if !sites.matches(u, &sites.of, RETURN) {
+        return Err(changed());
+    }
+    let q = params(u)?;
+    if required(&q, "next")? != sites.of.as_str() {
+        return Err(changed());
+    }
+    let ticket = if let Some(frag) = u.fragment() {
+        let (p, encoded) = frag.split_once('?').ok_or_else(changed)?;
+        if p != "/casLogin" || q.len() != 1 {
+            return Err(changed());
+        }
+        let mut f = sites.of.clone();
+        f.set_query(Some(encoded));
+        let fields = params(&f)?;
+        if fields.len() != 2 || required(&fields, "from")? != "/appCenter" {
+            return Err(changed());
+        }
+        required(&fields, "ticket")?.to_owned()
+    } else {
+        if q.len() != 2 {
+            return Err(changed());
+        }
+        required(&q, "ticket")?.to_owned()
+    };
+    if ticket.len() > 4096 || !ticket.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(changed());
+    }
+    Ok(ticket)
+}
+pub(crate) fn select_identity(html: &str, goto: &str, preferred: Option<&str>) -> Result<Fields> {
+    let doc = Html::parse_document(html);
+    one(&doc, "[name=identityDefault], #identityDefault")?;
+    let form = one(&doc, "form[name=Login]")?;
+    if form
+        .attr("method")
+        .is_some_and(|v| !v.eq_ignore_ascii_case("post"))
+        || form
+            .attr("action")
+            .is_some_and(|v| v != LOGIN && !v.is_empty())
+    {
+        return Err(page_changed());
+    }
+    let selector = Selector::parse("script").map_err(|_| page_changed())?;
+    let mut list = None;
+    for script in doc.select(&selector) {
+        let js = script.text().collect::<String>();
+        for (offset, _) in js.match_indices("defaultCodes") {
+            let before = js[..offset].trim_end();
+            if !["var", "let", "const"]
+                .iter()
+                .any(|keyword| before.ends_with(keyword))
+            {
+                continue;
+            }
+            let rest = js[offset + "defaultCodes".len()..]
+                .trim_start()
+                .strip_prefix('=')
+                .ok_or_else(page_changed)?
+                .trim_start();
+            let quote = rest
+                .chars()
+                .next()
+                .filter(|c| matches!(*c, '\'' | '"'))
+                .ok_or_else(page_changed)?;
+            let (value, _) = rest[1..].split_once(quote).ok_or_else(page_changed)?;
+            if list.replace(value.to_owned()).is_some() {
+                return Err(page_changed());
+            }
+        }
+    }
+    let raw = list.ok_or_else(page_changed)?;
+    let mut choices = Vec::new();
+    for item in raw.split(';').filter(|s| !s.trim().is_empty()) {
+        let (code, label) = item.split_once(':').ok_or_else(page_changed)?;
+        let code = code.trim();
+        if code.is_empty()
+            || code.len() > 128
+            || !code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || choices.iter().any(|(other, _)| *other == code)
+        {
+            return Err(page_changed());
+        }
+        choices.push((code, label.trim()));
+    }
+    let selected = if let Some(pref) = preferred {
+        choices
+            .iter()
+            .find(|(code, label)| *code == pref || *label == pref)
+    } else {
+        choices
+            .iter()
+            .find(|(code, label)| {
+                ["yanjiusheng", "研究生", "硕士", "博士"]
+                    .iter()
+                    .any(|k| code.contains(k) || label.contains(k))
+            })
+            .or_else(|| choices.first())
+    }
+    .ok_or_else(page_changed)?
+    .0;
+    let mut fields = Fields::new();
+    let selector = Selector::parse("input[name]").map_err(|_| page_changed())?;
+    for input in form.select(&selector) {
+        let name = input.attr("name").ok_or_else(page_changed)?;
+        if !matches!(
+            name,
+            "gotoOnFail" | "SunQueryParamsString" | "encoded" | "gx_charset"
+        ) {
+            continue;
+        }
+        if !input
+            .attr("type")
+            .is_some_and(|v| v.eq_ignore_ascii_case("hidden"))
+            || fields
+                .insert(name.to_owned(), input.attr("value").unwrap_or("").into())
+                .is_some()
+        {
+            return Err(page_changed());
+        }
+    }
+    for (k, v) in [
+        ("IDToken1", selected),
+        ("IDToken2", ""),
+        ("IDToken3", ""),
+        ("goto", goto),
+    ] {
+        fields.insert(k.into(), v.into());
+    }
+    Ok(fields)
+}

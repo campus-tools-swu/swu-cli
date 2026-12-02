@@ -200,7 +200,7 @@ impl Session<'_> {
     async fn start(&self, target: Target) -> Result<(Url, Option<String>, Option<Url>)> {
         let s = &self.engine.sites;
         let entry = match target {
-            Target::Office => at(&s.of, ENTRY),
+            Target::Office => of_entry_url(s),
             Target::Academic => at(&s.jw, JW_ENTRY),
         };
         let next = redirect(s, &self.get(&entry).await?)?;
@@ -272,81 +272,89 @@ impl Session<'_> {
             return Err(page_changed());
         }
         let html = String::from_utf8(bytes(page, 2 << 20).await?).map_err(|_| page_changed())?;
-        let mut form = login_form(s, url, &html, authorize)?;
-        let image = self.get(&at(&s.idm, IMAGE)).await?;
-        if image.status().as_u16() != 200
-            || !image
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.starts_with("image/"))
-        {
-            return Err(captcha());
-        }
-        let image = bytes(image, 1 << 20).await?;
-        let CaptchaOutcome::Answer {
-            code,
-            confidence: None,
-        } = self.engine.solver.solve(&image)?
-        else {
-            return Err(captcha());
-        };
-        if code.len() != 4 || !code.bytes().all(|c| c.is_ascii_digit()) {
-            return Err(captcha());
-        }
+        let base_form = login_form(s, url, &html, authorize)?;
         self.engine
             .limiter
             .check_and_record(&hex::encode(Sha256::digest(creds.username.as_bytes())))?;
-        form.fields.insert(
+        let mut encrypted_fields = base_form.fields;
+        encrypted_fields.insert(
             "IDToken1".into(),
-            des::encode(&creds.username, &form.random),
+            des::encode(&creds.username, &base_form.random),
         );
-        form.fields.insert(
+        encrypted_fields.insert(
             "IDToken2".into(),
-            des::encode(creds.password.expose_secret(), &form.random),
+            des::encode(creds.password.expose_secret(), &base_form.random),
         );
-        form.fields.insert("IDToken3".into(), String::new());
-        form.fields.insert("validateCode".into(), code);
-        let posted = self
-            .http
-            .post(at(&s.idm, LOGIN))
-            .form(&form.fields)
-            .send()
-            .await
-            .map_err(|_| network())?;
-        if matches!(posted.status().as_u16(), 307 | 308) {
-            return Err(changed());
-        }
-        if posted.status().as_u16() == 200 {
-            let html =
-                String::from_utf8(bytes(posted, 2 << 20).await?).map_err(|_| page_changed())?;
-            if html.contains("验证码错误") || html.contains("验证码不正确") {
+        encrypted_fields.insert("IDToken3".into(), String::new());
+        for attempt in 0..3 {
+            let image = self.get(&at(&s.idm, IMAGE)).await?;
+            if image.status().as_u16() != 200
+                || !image
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.starts_with("image/"))
+            {
                 return Err(captcha());
             }
-            if ["密码错误", "用户名或密码", "账号或密码", "账户已锁定"]
-                .iter()
-                .any(|s| html.contains(s))
-            {
-                return Err(rejected());
+            let image = bytes(image, 1 << 20).await?;
+            let CaptchaOutcome::Answer {
+                code,
+                confidence: None,
+            } = self.engine.solver.solve(&image)?
+            else {
+                return Err(captcha());
+            };
+            if !(3..=12).contains(&code.len()) || !code.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                return Err(captcha());
             }
-            let metadata = select_identity(
-                &html,
-                required(&form.fields, "goto")?,
-                self.engine.preferred_identity.as_deref(),
-            )?;
-            let selected = self
+            let mut fields = encrypted_fields.clone();
+            fields.insert("validateCode".into(), code);
+            let posted = self
                 .http
                 .post(at(&s.idm, LOGIN))
-                .form(&metadata)
+                .form(&fields)
                 .send()
                 .await
                 .map_err(|_| network())?;
-            if !matches!(selected.status().as_u16(), 301..=303) {
-                return Err(page_changed());
+            if matches!(posted.status().as_u16(), 307 | 308) {
+                return Err(changed());
             }
-            return Ok(selected);
+            if posted.status().as_u16() == 200 {
+                let html =
+                    String::from_utf8(bytes(posted, 2 << 20).await?).map_err(|_| page_changed())?;
+                if ["密码错误", "用户名或密码", "账号或密码", "账户已锁定"]
+                    .iter()
+                    .any(|marker| html.contains(marker))
+                {
+                    return Err(rejected());
+                }
+                if html.contains("验证码错误") || html.contains("验证码不正确") {
+                    if attempt < 2 {
+                        continue;
+                    }
+                    return Err(captcha());
+                }
+                let metadata = select_identity(
+                    &html,
+                    required(&fields, "goto")?,
+                    self.engine.preferred_identity.as_deref(),
+                )?;
+                let selected = self
+                    .http
+                    .post(at(&s.idm, LOGIN))
+                    .form(&metadata)
+                    .send()
+                    .await
+                    .map_err(|_| network())?;
+                if !matches!(selected.status().as_u16(), 301..=303) {
+                    return Err(page_changed());
+                }
+                return Ok(selected);
+            }
+            return Ok(posted);
         }
-        Ok(posted)
+        Err(captcha())
     }
     async fn login(&self, target: Target, creds: &AccountCredentials) -> Result<Url> {
         if creds.username.trim().is_empty() || creds.password.expose_secret().is_empty() {
@@ -361,7 +369,32 @@ impl Session<'_> {
                 if !callback_seen {
                     return Err(ticket_error());
                 }
-                return Ok(next);
+                if issued_ticket(s, &next).is_ok() {
+                    return Ok(next);
+                }
+                let q = params(&next)?;
+                if q.len() != 1
+                    || required(&q, "next")? != s.of.as_str()
+                    || !matches!(next.fragment(), None | Some("/casLogin?from=/appCenter"))
+                {
+                    return Err(ticket_error());
+                }
+                let mut req_url = next.clone();
+                req_url.set_fragment(None);
+                let r = self.get(&req_url).await?;
+                next = redirect(s, &r)?;
+                continue;
+            }
+            if target == Target::Office && extract_ticket_landing(s, &next).is_some() {
+                if !callback_seen {
+                    return Err(ticket_error());
+                }
+                let r = self.get(&next).await?;
+                if matches!(r.status().as_u16(), 200 | 404) {
+                    return Ok(next);
+                }
+                next = redirect(s, &r)?;
+                continue;
             }
             if next.fragment().is_some() {
                 return Err(changed());
@@ -384,7 +417,17 @@ impl Session<'_> {
                 }
                 self.get(&next).await?
             } else if target == Target::Office && s.matches(&next, &s.cas, CAS_CALLBACK) {
-                self.get(&next).await?
+                let r = self.get(&next).await?;
+                // SWU's CAS OAuth2 callbackAuthorize returns HTTP 412 with a single ticket query
+                // param; transform it into the federal callback code when no callback was seen yet.
+                if r.status().as_u16() == 412 && !callback_seen {
+                    let st = cas_callback_ticket(s, &next).ok_or_else(ticket_error)?;
+                    let state_val = state.as_deref().ok_or_else(changed)?;
+                    let transformed = transform_ticket(&st);
+                    next = build_of_callback_url(s, &transformed, state_val);
+                    continue;
+                }
+                r
             } else if target == Target::Office && s.matches(&next, &s.of, OF_CALLBACK) {
                 let q = params(&next)?;
                 if q.len() != 2 || required(&q, "state")? != state.as_deref().ok_or_else(changed)? {

@@ -7,7 +7,7 @@ use std::{
 };
 use swu_core::*;
 use swu_jw::JwClient;
-use swu_of::{CheckinService, Coordinates, OfClient, OfDormProvider};
+use swu_of::{CheckinService, Coordinates, Geocoder, OfClient, OfDormProvider};
 use swu_store::LocalStore;
 
 type Result<T> = std::result::Result<T, SwuError>;
@@ -34,6 +34,13 @@ pub struct Context<'a> {
     pub utility_base: &'a str,
 }
 impl Context<'_> {
+    fn geocoder(&self) -> Option<Geocoder> {
+        if std::env::var("SWU_DISABLE_GEOCODING").as_deref() == Ok("1") {
+            None
+        } else {
+            Some(Geocoder::from_env(self.timeout))
+        }
+    }
     fn of(&self) -> Result<(OfClient, String)> {
         let c = self.store.load_of(self.account)?.ok_or_else(missing)?;
         Ok((OfClient::new(c.token, self.timeout)?, c.student_id))
@@ -145,7 +152,21 @@ impl Context<'_> {
                 let (c, _) = self.of()?;
                 match action {
                     Of::Profile => value(c.profile().await?),
-                    Of::Dorm => value(c.dorm().await?),
+                    Of::Dorm => {
+                        let dorm = c.dorm().await?;
+                        if let Some(coords) = dorm.coordinates {
+                            let _ = self.store.remember(
+                                &dorm.building,
+                                &CoordinateRecord {
+                                    lat: coords.latitude(),
+                                    lon: coords.longitude(),
+                                    source: CoordinateSource::Official,
+                                    timestamp: epoch_millis(),
+                                },
+                            );
+                        }
+                        value(dorm)
+                    }
                     Of::Leaves => value(c.leaves().await?),
                 }
             }
@@ -228,17 +249,19 @@ impl Context<'_> {
             }
             Checkin::Probe(p) => {
                 let (client, id) = self.of()?;
+                let geocoder = self.geocoder();
                 value(
                     CheckinService::new(&client, &id)
-                        .probe(position(p)?)
+                        .probe_with_fallback(position(p)?, geocoder.as_ref(), Some(self.store))
                         .await?,
                 )
             }
             Checkin::Run { position: p, token } => {
                 let guard = self.store.try_acquire(self.account)?;
-                let coords =
-                    position(p)?.ok_or_else(|| bad("请提供当前位置 --latitude 和 --longitude"))?;
-                let (client, id) = if let Some(raw) = token {
+                let coords = position(p)?;
+                let env_token = std::env::var("SWU_TOKEN").ok().filter(|v| !v.is_empty());
+                let raw_token = token.as_deref().or(env_token.as_deref());
+                let (client, id) = if let Some(raw) = raw_token {
                     let token = swu_auth::validate_imported_of_token(raw)?;
                     let id = if self.account != "default"
                         && self.account.bytes().all(|c| c.is_ascii_digit())
@@ -257,9 +280,17 @@ impl Context<'_> {
                 } else {
                     self.of()?
                 };
+                let geocoder = self.geocoder();
                 value(
                     CheckinService::new(&client, &id)
-                        .run_locked(coords, guard, self.store, self.account)
+                        .run_locked_with_fallback(
+                            coords,
+                            guard,
+                            self.store,
+                            geocoder.as_ref(),
+                            Some(self.store),
+                            self.account,
+                        )
                         .await?,
                 )
             }

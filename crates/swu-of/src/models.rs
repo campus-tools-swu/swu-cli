@@ -1,7 +1,7 @@
 use super::{Result, error, schema};
 use jiff::civil::DateTime;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use swu_core::{ErrorCategory, now_shanghai};
 
 pub(crate) fn text_at<'a>(v: &'a Value, path: &str, stage: &'static str) -> Result<&'a str> {
@@ -9,6 +9,16 @@ pub(crate) fn text_at<'a>(v: &'a Value, path: &str, stage: &'static str) -> Resu
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.trim() == *s)
         .ok_or_else(|| schema(stage))
+}
+
+fn parse_coord_number(value: &Value) -> Option<f64> {
+    if let Some(n) = value.as_f64() {
+        return n.is_finite().then_some(n);
+    }
+    value
+        .as_str()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
 }
 
 #[derive(Debug, Serialize)]
@@ -19,6 +29,8 @@ pub struct StudentProfile {
 pub struct DormitoryInfo {
     pub building: String,
     pub room: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coordinates: Option<Coordinates>,
 }
 impl DormitoryInfo {
     pub(crate) fn parse(v: &Value) -> Result<Self> {
@@ -34,15 +46,35 @@ impl DormitoryInfo {
             }
             Ok(text_at(item, "/value", "dorm")?.to_owned())
         };
+        let location_candidates: Vec<&Value> = columns
+            .iter()
+            .filter(|c| {
+                c.get("prop").and_then(Value::as_str) == Some("qddz")
+                    || (c.get("prop").is_none()
+                        && c.get("address").is_some()
+                        && c.get("latitude").is_some()
+                        && c.get("longitude").is_some()
+                        && c.get("qdbj").is_some())
+            })
+            .collect();
+        if location_candidates.len() > 1 {
+            return Err(schema("dorm"));
+        }
+        let coordinates = location_candidates.first().and_then(|loc| {
+            let lat = loc.get("latitude").and_then(parse_coord_number)?;
+            let lon = loc.get("longitude").and_then(parse_coord_number)?;
+            Coordinates::new(lat, lon).ok()
+        });
         Ok(Self {
             building: field("qsqddd")?,
             room: field("qdbj")?,
+            coordinates,
         })
     }
 }
 
-/// Current coordinates supplied by the caller in the map coordinate system used by OF.
-#[derive(Clone, Copy, Serialize)]
+/// Coordinates in the GCJ-02 map coordinate system used by OF (Beibei or Rongchang campus).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Coordinates {
     latitude: f64,
     longitude: f64,
@@ -65,6 +97,67 @@ impl Coordinates {
                 false,
             ))
         }
+    }
+    pub fn latitude(&self) -> f64 {
+        self.latitude
+    }
+    pub fn longitude(&self) -> f64 {
+        self.longitude
+    }
+    pub fn district_ad_code(&self) -> &'static str {
+        if (29.37..=29.44).contains(&self.latitude) && (105.55..=105.63).contains(&self.longitude) {
+            "500153"
+        } else {
+            "500109"
+        }
+    }
+    pub(crate) fn verify_map_data(&self, address: &str, time_ms: i64) -> Value {
+        json!({
+            "errorCode": 0,
+            "errorMessage": "",
+            "locationType": 5,
+            "accuracy": 30,
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "province": "",
+            "city": "",
+            "district": "",
+            "road": "",
+            "address": address,
+            "netType": "wifi",
+            "operatorType": "unknown",
+            "imei": "imei",
+            "time": time_ms,
+            "provider": "lbs",
+            "isFromMock": false,
+            "isGpsEnabled": true,
+            "isWifiEnabled": true,
+            "isMobileEnabled": true,
+            "isOffset": true,
+            "cityAdCode": "023",
+            "districtAdCode": self.district_ad_code(),
+        })
+    }
+    pub(crate) fn submit_qddz(&self, address: &str, time_ms: i64) -> Value {
+        json!({
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "address": address,
+            "netType": "wifi",
+            "operatorType": "unknown",
+            "imei": "imei",
+            "time": time_ms,
+            "provider": "lbs",
+            "isFromMock": false,
+            "isGpsEnabled": true,
+            "isWifiEnabled": true,
+            "isMobileEnabled": false,
+            "isOffset": true,
+            "cityAdCode": "023",
+            "districtAdCode": self.district_ad_code(),
+            "isArea": true,
+            "tip": "当前在签到范围内",
+        })
     }
 }
 
@@ -145,7 +238,8 @@ impl LeaveRecord {
                     interval: Some(interval),
                 })
             }
-            "审核中" | "未同意" | "已拒绝" | "已撤销" | "已驳回" => Ok(Self {
+            "审核中" | "审批中" | "未同意" | "已拒绝" | "已撤销" | "已驳回" | "已取消"
+            | "已销假" | "草稿" => Ok(Self {
                 status: status.into(),
                 start: None,
                 end: None,

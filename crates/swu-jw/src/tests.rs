@@ -152,3 +152,25 @@ async fn remaining_services_decode_upstream_fields() {
     );
     assert_eq!(jw.buildings(2026, 1, "1").await.unwrap()[0].id, "13");
 }
+#[tokio::test]
+async fn grid_accepts_rows_alias_and_zero_total_page() {
+    let (server, jw) = client().await;
+    Mock::given(path("/jwglxt/cjcx/cjcx_cxDgXscj.html"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "totalPage": 1,
+            "rows": [{"kcmc": "高数", "cj": "90", "xf": 4, "jd": 4.0}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/jwglxt/kwgl/kscx_cxXsksxxIndex.html"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "totalPage": 0,
+            "items": []
+        })))
+        .mount(&server)
+        .await;
+    let grades = jw.grades(2026, 1).await.unwrap();
+    assert_eq!(grades.courses.len(), 1);
+    assert_eq!(grades.courses[0].title, "高数");
+    assert!(jw.exams(2026, 1).await.unwrap().is_empty());
+}

@@ -1,7 +1,12 @@
 mod checkin;
+mod geocoding;
 mod models;
 
 pub use checkin::{CheckinOutcome, CheckinService};
+pub use geocoding::{
+    BEIBEI_CAMPUS, CampusBounds, Geocoder, RONGCHANG_CAMPUS, build_dormitory_queries,
+    wgs84_to_gcj02,
+};
 pub use models::{
     Coordinates, DormitoryInfo, LeaveRecord, StudentProfile, Transition, VerifyResult,
 };
@@ -135,10 +140,12 @@ impl OfClient {
             let code = code
                 .as_str()
                 .map(str::to_owned)
-                .unwrap_or_else(|| code.to_string());
+                .unwrap_or_else(|| code.to_string())
+                .trim()
+                .to_ascii_lowercase();
             match code.as_str() {
                 "401" | "403" => return Err(expired()),
-                "0" | "200" => {}
+                "0" | "200" | "20000" | "00000" | "success" | "ok" | "true" => {}
                 _ => return Err(schema(stage)),
             }
         }
@@ -204,11 +211,11 @@ impl OfClient {
         }
         Err(schema("leave"))
     }
-    async fn verify(&self, coords: Coordinates) -> Result<VerifyResult> {
+    async fn verify(&self, coords: Coordinates, address: &str) -> Result<VerifyResult> {
         let req = self
             .post("cqlc/verify")
             .query(&[("businessKey", BUSINESS_KEY)])
-            .json(&json!({"mapData":coords}));
+            .json(&json!({"mapData": coords.verify_map_data(address, swu_core::epoch_millis())}));
         let v = self.request(req, "verify").await?;
         let yes = v
             .pointer("/data/isArea")

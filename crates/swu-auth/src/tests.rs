@@ -134,7 +134,12 @@ async fn authenticates_both_with_one_manual_form_and_uses_only_jw_cookies() {
         ("response_type", "code"),
         ("redirect_uri", at(&base, OF_CALLBACK).as_str()),
     ]);
+    let mut expected_service = at(&base, RETURN);
+    expected_service
+        .query_pairs_mut()
+        .append_pair("next", base.as_str());
     Mock::given(path(ENTRY))
+        .and(query_param("service", expected_service.as_str()))
         .respond_with(location(&oa))
         .mount(&mock)
         .await;
@@ -290,8 +295,114 @@ fn chooses_only_server_advertised_identity_and_clears_credentials() {
         .is_err()
     );
 }
+#[test]
+fn transform_ticket_matches_swu_cipher() {
+    assert_eq!(transform_ticket("ST-09AZaz:/"), "CD-54KJpo:/");
+}
 #[tokio::test]
-async fn school_rejection_does_not_produce_a_synthetic_callback() {
+async fn live_swu_412_callback_and_404_ticket_landing_succeeds() {
+    let mock = MockServer::start().await;
+    let base = Url::parse(&mock.uri()).unwrap();
+    let sites = Sites {
+        idm: base.clone(),
+        cas: base.clone(),
+        jw: base.clone(),
+        of: base.clone(),
+    };
+    let mut engine = UnifiedAuthEngine::new(
+        Arc::new(Input),
+        Arc::new(Limiter(AtomicUsize::new(0))),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    engine.sites = sites;
+    let state = "abcdefghijklmnop";
+    let mut oa = at(&base, CAS_AUTH);
+    oa.query_pairs_mut().extend_pairs([
+        ("client_id", "cas6"),
+        ("scope", "simple"),
+        ("state", state),
+        ("response_type", "code"),
+        ("redirect_uri", at(&base, OF_CALLBACK).as_str()),
+    ]);
+    let mut cas = at(&base, CAS_LOGIN);
+    cas.query_pairs_mut().extend_pairs([
+        ("service", at(&base, CAS_CALLBACK).as_str()),
+        ("originalRequestUrl", oa.as_str()),
+    ]);
+    let mut callback = at(&base, CAS_CALLBACK);
+    callback
+        .query_pairs_mut()
+        .append_pair("ticket", "ST-1234-AbZy");
+    let mut expected_service = at(&base, RETURN);
+    expected_service
+        .query_pairs_mut()
+        .append_pair("next", base.as_str());
+    Mock::given(path(ENTRY))
+        .and(query_param("service", expected_service.as_str()))
+        .respond_with(location(&oa))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    for (path_value, next) in [(CAS_AUTH, cas), (CAS_LOGIN, callback)] {
+        Mock::given(path(path_value))
+            .respond_with(location(&next))
+            .expect(1)
+            .mount(&mock)
+            .await;
+    }
+    Mock::given(path(CAS_CALLBACK))
+        .and(query_param("ticket", "ST-1234-AbZy"))
+        .respond_with(ResponseTemplate::new(412))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let expected_code = format!("{}@@hxbeat", transform_ticket("ST-1234-AbZy"));
+    let landing = Url::parse(&format!(
+        "{}/&ticket=FINAL+TICKET%2F1",
+        base.as_str().trim_end_matches('/')
+    ))
+    .unwrap();
+    Mock::given(path(OF_CALLBACK))
+        .and(query_param("code", expected_code.as_str()))
+        .and(query_param("state", state))
+        .respond_with(location(&landing))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(path("/&ticket=FINAL+TICKET%2F1"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(path(EXCHANGE))
+        .and(query_param("token", "FINAL+TICKET/1"))
+        .and(query_param("remember", "true"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"data":"office-token-412"})),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(path("/gateway/fighter-middle/api/auth/user"))
+        .and(header("fighter-auth-token", "office-token-412"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"data":{"subject":{"username":"test-person"}}})),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let creds = AccountCredentials {
+        username: "test-person".into(),
+        password: "test".into(),
+    };
+    let token = engine.authenticate_of(&creds).await.unwrap();
+    assert_eq!(token.expose_secret(), "office-token-412");
+}
+#[tokio::test]
+async fn invalid_412_without_ticket_fails_closed_without_leaking_body() {
     let mock = MockServer::start().await;
     let base = Url::parse(&mock.uri()).unwrap();
     let sites = Sites {
@@ -320,10 +431,7 @@ async fn school_rejection_does_not_produce_a_synthetic_callback() {
         ("service", at(&base, CAS_CALLBACK).as_str()),
         ("originalRequestUrl", oa.as_str()),
     ]);
-    let mut callback = at(&base, CAS_CALLBACK);
-    callback
-        .query_pairs_mut()
-        .append_pair("ticket", "opaque-test");
+    let callback = at(&base, CAS_CALLBACK);
     for (path_value, next) in [(ENTRY, oa), (CAS_AUTH, cas), (CAS_LOGIN, callback)] {
         Mock::given(path(path_value))
             .respond_with(location(&next))
@@ -342,6 +450,6 @@ async fn school_rejection_does_not_produce_a_synthetic_callback() {
     };
     let err = engine.authenticate_of(&creds).await.unwrap_err();
     assert_eq!(err.category, ErrorCategory::TicketFailed);
-    assert!(!format!("{err:?}").contains("opaque-test"));
+    assert!(!format!("{err:?}").contains("secret-marker"));
     assert_eq!(mock.received_requests().await.unwrap().len(), 4);
 }

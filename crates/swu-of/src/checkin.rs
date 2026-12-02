@@ -1,10 +1,13 @@
-use super::{Coordinates, DormitoryInfo, LeaveRecord, OfClient, Result, Transition, error, schema};
+use super::{
+    Coordinates, DormitoryInfo, Geocoder, LeaveRecord, OfClient, Result, Transition, error, schema,
+};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::time::Duration;
 use swu_core::{
-    AccountCredentials, AttemptEntry, AttemptStage, AttemptStatus, ErrorCategory, OfAuthenticator,
-    RuntimeLockFactory, RuntimeLockGuard, StatusStore, epoch_millis, today_shanghai,
+    AccountCredentials, AttemptEntry, AttemptStage, AttemptStatus, CoordinateHistoryStore,
+    CoordinateRecord, CoordinateSource, ErrorCategory, OfAuthenticator, RuntimeLockFactory,
+    RuntimeLockGuard, StatusStore, epoch_millis, today_shanghai,
 };
 use tokio::time::sleep;
 
@@ -78,8 +81,8 @@ impl<'a> CheckinService<'a> {
             date,
         }))
     }
-    async fn verify(&self, coords: Coordinates) -> Result<()> {
-        if self.client.verify(coords).await?.is_area {
+    async fn verify(&self, coords: Coordinates, address: &str) -> Result<()> {
+        if self.client.verify(coords, address).await?.is_area {
             Ok(())
         } else {
             Err(error(
@@ -90,16 +93,74 @@ impl<'a> CheckinService<'a> {
             ))
         }
     }
+    fn record_coords(
+        history: Option<&dyn CoordinateHistoryStore>,
+        building: &str,
+        coords: Coordinates,
+        source: CoordinateSource,
+    ) {
+        if let Some(store) = history {
+            let _ = store.remember(
+                building,
+                &CoordinateRecord {
+                    lat: coords.latitude(),
+                    lon: coords.longitude(),
+                    source,
+                    timestamp: epoch_millis(),
+                },
+            );
+        }
+    }
+    async fn resolve_coords_async(
+        explicit: Option<Coordinates>,
+        dorm: &DormitoryInfo,
+        geocoder: Option<&Geocoder>,
+        history: Option<&dyn CoordinateHistoryStore>,
+    ) -> Option<Coordinates> {
+        if let Some(coords) = explicit {
+            return Some(coords);
+        }
+        if let Some(coords) = dorm.coordinates {
+            Self::record_coords(history, &dorm.building, coords, CoordinateSource::Official);
+            return Some(coords);
+        }
+        if let Some(geocoder) = geocoder
+            && let Some((coords, source)) = geocoder.resolve(&dorm.building).await
+        {
+            Self::record_coords(history, &dorm.building, coords, source);
+            return Some(coords);
+        }
+        history
+            .and_then(|store| store.latest(&dorm.building).ok().flatten())
+            .and_then(|record| Coordinates::new(record.lat, record.lon).ok())
+    }
     pub async fn probe(&self, coords: Option<Coordinates>) -> Result<CheckinOutcome> {
+        self.probe_with_history(coords, None).await
+    }
+    pub async fn probe_with_history(
+        &self,
+        coords: Option<Coordinates>,
+        history: Option<&dyn CoordinateHistoryStore>,
+    ) -> Result<CheckinOutcome> {
+        self.probe_with_fallback(coords, None, history).await
+    }
+    pub async fn probe_with_fallback(
+        &self,
+        coords: Option<Coordinates>,
+        geocoder: Option<&Geocoder>,
+        history: Option<&dyn CoordinateHistoryStore>,
+    ) -> Result<CheckinOutcome> {
         match self.prepare().await? {
             Preparation::Stop(outcome) => Ok(outcome),
-            Preparation::Pending(_) => match coords {
-                Some(coords) => {
-                    self.verify(coords).await?;
-                    Ok(CheckinOutcome::Ready)
+            Preparation::Pending(task) => {
+                match Self::resolve_coords_async(coords, &task.dorm, geocoder, history).await {
+                    Some(resolved) => {
+                        self.verify(resolved, &task.dorm.building).await?;
+                        Ok(CheckinOutcome::Ready)
+                    }
+                    None => Ok(CheckinOutcome::NeedsLocation),
                 }
-                None => Ok(CheckinOutcome::NeedsLocation),
-            },
+            }
         }
     }
     pub async fn doctor(
@@ -113,10 +174,11 @@ impl<'a> CheckinService<'a> {
         let service = CheckinService::new(&client, &creds.username);
         service.identity().await?;
         let leaves = client.leaves().await?;
-        client.dorm().await?;
+        let dorm = client.dorm().await?;
         let transition = client.transition().await?;
-        if let Some(point) = coords {
-            service.verify(point).await?
+        let resolved = coords.or(dorm.coordinates);
+        if let Some(point) = resolved {
+            service.verify(point, &dorm.building).await?
         }
         if leaves.iter().any(LeaveRecord::active) {
             return Ok(CheckinOutcome::OnLeave);
@@ -124,7 +186,7 @@ impl<'a> CheckinService<'a> {
         Ok(match transition {
             None => CheckinOutcome::NoTask,
             Some(t) if t.checked() => CheckinOutcome::AlreadyCheckedIn,
-            Some(_) if coords.is_none() => CheckinOutcome::NeedsLocation,
+            Some(_) if resolved.is_none() => CheckinOutcome::NeedsLocation,
             Some(_) => CheckinOutcome::Ready,
         })
     }
@@ -145,8 +207,31 @@ impl<'a> CheckinService<'a> {
         status: &dyn StatusStore,
         profile: &str,
     ) -> Result<CheckinOutcome> {
+        self.run_locked_with_history(Some(coords), guard, status, None, profile)
+            .await
+    }
+    pub async fn run_locked_with_history(
+        &self,
+        coords: Option<Coordinates>,
+        guard: Box<dyn RuntimeLockGuard>,
+        status: &dyn StatusStore,
+        history: Option<&dyn CoordinateHistoryStore>,
+        profile: &str,
+    ) -> Result<CheckinOutcome> {
+        self.run_locked_with_fallback(coords, guard, status, None, history, profile)
+            .await
+    }
+    pub async fn run_locked_with_fallback(
+        &self,
+        coords: Option<Coordinates>,
+        guard: Box<dyn RuntimeLockGuard>,
+        status: &dyn StatusStore,
+        geocoder: Option<&Geocoder>,
+        history: Option<&dyn CoordinateHistoryStore>,
+        profile: &str,
+    ) -> Result<CheckinOutcome> {
         let date = today_shanghai();
-        let result = self.execute(coords).await;
+        let result = self.execute(coords, geocoder, history).await;
         let (status_code, stage, category) = match &result {
             Ok(outcome) => (
                 match outcome {
@@ -198,7 +283,12 @@ impl<'a> CheckinService<'a> {
         }
         result
     }
-    async fn execute(&self, coords: Coordinates) -> Result<CheckinOutcome> {
+    async fn execute(
+        &self,
+        coords: Option<Coordinates>,
+        geocoder: Option<&Geocoder>,
+        history: Option<&dyn CoordinateHistoryStore>,
+    ) -> Result<CheckinOutcome> {
         let mut prepared = self.prepare().await;
         // Retry the read-only preparation once. Verification and submission each run at most once.
         if matches!(&prepared, Ok(Preparation::Stop(CheckinOutcome::NoTask)))
@@ -211,7 +301,17 @@ impl<'a> CheckinService<'a> {
             Preparation::Stop(outcome) => return Ok(outcome),
             Preparation::Pending(task) => task,
         };
-        self.verify(coords).await?;
+        let resolved = Self::resolve_coords_async(coords, &task.dorm, geocoder, history)
+            .await
+            .ok_or_else(|| {
+                error(
+                    ErrorCategory::ConfigError,
+                    "location",
+                    "缺少有效宿舍坐标，请提供 --latitude 和 --longitude",
+                    false,
+                )
+            })?;
+        self.verify(resolved, &task.dorm.building).await?;
         if task.date != today_shanghai() {
             return Err(schema("transition"));
         }
@@ -229,12 +329,17 @@ impl<'a> CheckinService<'a> {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| form_id.to_string());
-        // Only send measured coordinates and properties confirmed by the school.
-        let mut map = serde_json::to_value(coords).map_err(|_| schema("location"))?;
-        map["time"] = Value::from(epoch_millis());
-        map["isArea"] = Value::Bool(true);
-        let payload = json!({"id":record_id,"formId":form_id,"tsrq":task.date,"xh":self.expected_student_id,
-            "qdsj":["21:00","23:30"],"qsqddd":task.dorm.building,"qdbj":task.dorm.room,"qddz":map});
+        let map = resolved.submit_qddz(&task.dorm.building, epoch_millis());
+        let payload = json!({
+            "id": record_id,
+            "formId": form_id,
+            "tsrq": task.date,
+            "xh": self.expected_student_id,
+            "qdsj": ["21:00", "23:30"],
+            "qsqddd": task.dorm.building,
+            "qdbj": task.dorm.room,
+            "qddz": map,
+        });
         let req = self
             .client
             .post("form-instance/save")

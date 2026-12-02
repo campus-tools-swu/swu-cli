@@ -182,12 +182,19 @@ impl JwClient {
             form.push(("queryModel.currentPage", page.to_string()));
             let data = self.json(path, &form).await?;
             form.pop();
-            let rows = data["items"].as_array().ok_or_else(schema)?;
+            let rows = data
+                .get("items")
+                .or_else(|| data.get("rows"))
+                .and_then(Value::as_array)
+                .ok_or_else(schema)?;
             let total = field(&data, &["totalPage"]);
             let done = if total.is_empty() {
                 rows.len() < 100
             } else {
                 let last = total.parse::<usize>().map_err(|_| schema())?;
+                if last == 0 {
+                    return Ok(result);
+                }
                 if last > 100 || (page < last && rows.is_empty()) {
                     return Err(schema());
                 }

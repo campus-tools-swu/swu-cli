@@ -61,11 +61,8 @@ impl CaptchaSolver for PromptSolver {
             )
         };
         let image = render_image(bytes)?;
-        write!(
-            std::io::stderr(),
-            "{image}请输入图中的四位数字（回车取消） "
-        )
-        .map_err(|_| io_error())?;
+        write!(std::io::stderr(), "{image}请输入图中的验证码（回车取消） ")
+            .map_err(|_| io_error())?;
         std::io::stderr().flush().map_err(|_| io_error())?;
         let mut line = String::new();
         std::io::stdin()
@@ -75,7 +72,7 @@ impl CaptchaSolver for PromptSolver {
         if code.is_empty() {
             return Ok(CaptchaOutcome::Cancelled);
         }
-        if code.len() != 4 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        if !(3..=12).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(io_error());
         }
         Ok(CaptchaOutcome::Answer {

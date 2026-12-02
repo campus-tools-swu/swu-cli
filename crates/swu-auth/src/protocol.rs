@@ -87,6 +87,91 @@ pub(crate) fn at(site: &Url, path: &str) -> Url {
     url.set_path(path);
     url
 }
+pub(crate) fn of_entry_url(sites: &Sites) -> Url {
+    let mut service = at(&sites.of, RETURN);
+    service
+        .query_pairs_mut()
+        .append_pair("next", sites.of.as_str());
+    let mut entry = at(&sites.of, ENTRY);
+    entry
+        .query_pairs_mut()
+        .append_pair("service", service.as_str());
+    entry
+}
+pub(crate) fn transform_ticket(ticket: &str) -> String {
+    ticket
+        .chars()
+        .map(|c| match c {
+            '-' | ':' | '/' => c,
+            '0'..='9' => char::from(b'0' + (c as u8 - b'0' + 5) % 10),
+            'A'..='Z' => char::from(b'A' + (c as u8 - b'A' + 10) % 26),
+            'a'..='z' => char::from(b'a' + (c as u8 - b'a' + 15) % 26),
+            _ => c,
+        })
+        .collect()
+}
+pub(crate) fn build_of_callback_url(sites: &Sites, transformed_ticket: &str, state: &str) -> Url {
+    let mut url = at(&sites.of, OF_CALLBACK);
+    url.query_pairs_mut().extend_pairs([
+        ("code", format!("{transformed_ticket}@@hxbeat")),
+        ("state", state.to_owned()),
+    ]);
+    url
+}
+pub(crate) fn cas_callback_ticket(sites: &Sites, u: &Url) -> Option<String> {
+    sites.check(u, &sites.cas, CAS_CALLBACK).ok()?;
+    let q = params(u).ok()?;
+    if q.len() != 1 {
+        return None;
+    }
+    let ticket = required(&q, "ticket").ok()?;
+    if ticket.len() <= 4096 && ticket.bytes().all(|c| c.is_ascii_graphic()) {
+        Some(ticket.to_owned())
+    } else {
+        None
+    }
+}
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+pub(crate) fn extract_ticket_landing(sites: &Sites, u: &Url) -> Option<String> {
+    if u.origin() != sites.of.origin()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return None;
+    }
+    let raw = u.path().strip_prefix("/&ticket=")?;
+    if raw.is_empty() || raw.contains('/') {
+        return None;
+    }
+    let decoded = percent_decode_path(raw)?;
+    if !decoded.is_empty() && decoded.len() <= 4096 && decoded.bytes().all(|c| c.is_ascii_graphic())
+    {
+        Some(decoded)
+    } else {
+        None
+    }
+}
 pub(crate) fn exact_goto(sites: &Sites, raw: &str, expected: &Url) -> Result<()> {
     let actual = sites.normalize(Url::parse(raw).map_err(|_| changed())?)?;
     sites.check(&actual, &sites.idm, AUTHORIZE)?;
@@ -132,7 +217,7 @@ pub(crate) fn login_form(sites: &Sites, page: &Url, html: &str, authorize: &Url)
     exact(one(&doc, "img#kaptchaImage")?.attr("src"), IMAGE)?;
     let random = one(&doc, "input#codeRandom")?
         .attr("value")
-        .filter(|s| s.len() == 24 && s.is_ascii())
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.is_ascii())
         .ok_or_else(page_changed)?
         .to_owned();
     let selector = Selector::parse("input[name]").map_err(|_| page_changed())?;
@@ -229,6 +314,9 @@ pub(crate) fn authorize_url(sites: &Sites, mut cas: Url) -> Url {
     auth
 }
 pub(crate) fn issued_ticket(sites: &Sites, u: &Url) -> Result<String> {
+    if let Some(ticket) = extract_ticket_landing(sites, u) {
+        return Ok(ticket);
+    }
     if !sites.matches(u, &sites.of, RETURN) {
         return Err(changed());
     }

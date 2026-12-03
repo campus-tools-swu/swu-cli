@@ -6,9 +6,9 @@
 
 Windows 使用当前用户的 DPAPI 保护落盘的凭据。Unix 会话文件仅允许拥有者访问，私有目录要求 0700；同一用户或管理员仍具有访问能力。账户密码存储后端在 macOS 使用 Keychain，在 Linux 桌面使用 Secret Service。无桌面服务的 Linux 环境使用 XChaCha20-Poly1305 加密和独立的 0600 密钥文件；可使用 `SWU_VAULT_KEY` 指定独立保管的 32 字节密钥，编码为 64 个十六进制字符。备份授权范围应覆盖整个凭据目录。
 
-登录频控按上海日期统计，同一配置根目录内默认每账号每天最多三次完整登录，所有账号合计六次。已有会话仍可用于只读查询。`auth import-token --from-stdin` 和 `auth import-jw --from-stdin` 从标准输入读取一行，可配合密码管理器管道使用。`swu checkin run` 也支持通过环境变量 `SWU_TOKEN`（或 `--token` 参数；未缓存身份时需配合 `--account 学号`）传入办事大厅令牌；应优先使用 `auth import-token --from-stdin` 或 `SWU_TOKEN`，避免将明文凭据写在 `--token` 等命令行参数中暴露给 shell 历史和进程检查工具。
+交互式终端登录不设本地每日次数限额，已有会话可直接用于只读查询。`auth import-token --from-stdin` 和 `auth import-jw --from-stdin` 从标准输入读取一行，可配合密码管理器管道使用。`swu checkin run` 也支持通过环境变量 `SWU_TOKEN`（或 `--token` 参数；未缓存身份时需配合 `--account 学号`）传入办事大厅令牌；应优先使用 `auth import-token --from-stdin` 或 `SWU_TOKEN`，避免将明文凭据写在 `--token` 等命令行参数中暴露给 shell 历史和进程检查工具。
 
-所有 HTTP 客户端均禁用自动重定向；登录阶段仅允许在学校白名单源（`idm.swu.edu.cn`、`uaaap.swu.edu.cn`、`of.swu.edu.cn`、`jw.swu.edu.cn`）之间按步骤校验跳转，业务接口拒绝一切 3xx 响应。办事大厅（`of.swu.edu.cn`）OAuth 登录会将 `redirect_uri` 中冗余的 `:443` 规范化后再发起授权；当 `/cas/oauth2.0/callbackAuthorize` 返回 HTTP `412` 时，仅在严格校验同源同路径与单 `ticket` 参数后经 `transform_ticket` 拼接 `@@hxbeat` 构造联邦回调 `code`，并在回调完成后兼容返回 HTTP `404`（或 `200`）的 `/&ticket=...` 落地路径以提取票据。验证码始终由用户在交互终端人工输入；单次登录遇到验证码错误时自动刷新图片，最多允许 3 次人工验证码尝试，密码错误或账户锁定则立即中止。
+所有 HTTP 客户端均禁用自动重定向；登录阶段仅允许在学校白名单源（`idm.swu.edu.cn`、`uaaap.swu.edu.cn`、`of.swu.edu.cn`、`jw.swu.edu.cn`）之间按步骤校验跳转（含将学校遗留 `http://idm.swu.edu.cn` 与 `http://jw.swu.edu.cn` 登录/教务路径规范升级为 HTTPS），业务接口拒绝一切 3xx 响应。办事大厅（`of.swu.edu.cn`）OAuth 登录会将 `redirect_uri` 中冗余的 `:443` 规范化后再发起授权；当 `/cas/oauth2.0/callbackAuthorize` 返回 HTTP `412` 时，仅在严格校验同源同路径与单 `ticket` 参数后经 `transform_ticket` 拼接 `@@hxbeat` 构造联邦回调 `code`，并跟随 `of.swu.edu.cn/cas/login` 与 `resolve-cas-return` 落地至 `/&ticket=...` 提取交换票据。教务（`jw.swu.edu.cn`）登录后依次通过 `xsxxwh_cxCkDgxsxx.html`、`xsgrxxwh_cxXsgrxx.html`（当 JSON 接口返回 `null` 时）与 `index_initMenu.html` 核验学号一致性，并仅提取 `/jwglxt` 作用域的会话 Cookie。验证码以单宽纯 ASCII 渲染并始终由用户在交互终端人工输入；单次登录遇到验证码错误时自动刷新图片，最多允许 3 次人工验证码尝试，密码错误或账户锁定则立即中止。
 
 ## 查寝
 

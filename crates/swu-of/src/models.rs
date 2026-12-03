@@ -217,35 +217,35 @@ pub struct LeaveRecord {
 }
 impl LeaveRecord {
     pub(crate) fn parse(v: &Value) -> Result<Self> {
-        let status = text_at(v, "/lcztmc", "leave")?;
-        match status {
-            "已同意" => {
-                let start = text_at(v, "/kssj", "leave")?;
-                let end = text_at(v, "/jssj", "leave")?;
-                let parse = |s: &str| {
-                    DateTime::strptime("%Y-%m-%d %H:%M", s)
-                        .or_else(|_| DateTime::strptime("%Y-%m-%d %H:%M:%S", s))
-                        .map_err(|_| schema("leave"))
-                };
-                let interval = (parse(start)?, parse(end)?);
-                if interval.0 > interval.1 {
-                    return Err(schema("leave"));
-                }
-                Ok(Self {
-                    status: status.into(),
-                    start: Some(start.into()),
-                    end: Some(end.into()),
-                    interval: Some(interval),
-                })
+        let status = text_at(v, "/lcztmc", "leave.lcztmc")?;
+        if status.chars().any(char::is_control) {
+            return Err(schema("leave.lcztmc"));
+        }
+        if status == "已同意" {
+            let start = text_at(v, "/kssj", "leave.date")?;
+            let end = text_at(v, "/jssj", "leave.date")?;
+            let parse = |s: &str| {
+                DateTime::strptime("%Y-%m-%d %H:%M", s)
+                    .or_else(|_| DateTime::strptime("%Y-%m-%d %H:%M:%S", s))
+                    .map_err(|_| schema("leave.date"))
+            };
+            let interval = (parse(start)?, parse(end)?);
+            if interval.0 > interval.1 {
+                return Err(schema("leave.date"));
             }
-            "审核中" | "审批中" | "未同意" | "已拒绝" | "已撤销" | "已驳回" | "已取消"
-            | "已销假" | "草稿" => Ok(Self {
+            Ok(Self {
+                status: status.into(),
+                start: Some(start.into()),
+                end: Some(end.into()),
+                interval: Some(interval),
+            })
+        } else {
+            Ok(Self {
                 status: status.into(),
                 start: None,
                 end: None,
                 interval: None,
-            }),
-            _ => Err(schema("leave")),
+            })
         }
     }
     pub fn active(&self) -> bool {

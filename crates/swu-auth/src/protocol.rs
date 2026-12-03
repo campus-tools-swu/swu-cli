@@ -1,7 +1,7 @@
-use crate::{Result, changed, page_changed};
+use crate::{Result, changed, changed_at, page_changed, page_changed_at, rejected_at};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use scraper::{ElementRef, Html, Selector};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
 pub(crate) const ENTRY: &str = "/cas/oauth/login/SWU_CAS2_FEDERAL";
@@ -11,6 +11,7 @@ pub(crate) const EXCHANGE: &str = "/gateway/fighter-middle/api/integrate/uaap/ca
 pub(crate) const JW_ENTRY: &str = "/sso/zllogin";
 pub(crate) const JW_HOME: &str = "/jwglxt/xtgl/index_initMenu.html";
 pub(crate) const JW_PROFILE: &str = "/jwglxt/xsxxxggl/xsxxwh_cxCkDgxsxx.html";
+pub(crate) const JW_PROFILE_HTML: &str = "/jwglxt/xsxxxggl/xsgrxxwh_cxXsgrxx.html";
 pub(crate) const CAS_LOGIN: &str = "/cas/login";
 pub(crate) const CAS_AUTH: &str = "/cas/oauth2.0/authorize";
 pub(crate) const CAS_CALLBACK: &str = "/cas/oauth2.0/callbackAuthorize";
@@ -33,6 +34,7 @@ pub(crate) fn required<'a>(q: &'a Fields, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(changed)
 }
+#[derive(Clone)]
 pub(crate) struct Sites {
     pub idm: Url,
     pub cas: Url,
@@ -50,22 +52,38 @@ impl Sites {
         })
     }
     pub fn normalize(&self, mut u: Url) -> Result<Url> {
-        if u.scheme() == "http"
-            && u.host_str() == Some("idm.swu.edu.cn")
-            && u.port().is_none()
-            && matches!(u.path(), LOGIN | AUTHORIZE)
-        {
-            u.set_scheme("https").map_err(|_| changed())?;
+        if u.scheme() == "http" && u.port().is_none() {
+            let upgrade_idm =
+                u.host_str() == Some("idm.swu.edu.cn") && matches!(u.path(), LOGIN | AUTHORIZE);
+            let upgrade_jw = u.host_str() == Some("jw.swu.edu.cn")
+                && (u.path() == JW_ENTRY || u.path().starts_with("/jwglxt/"));
+            if upgrade_idm || upgrade_jw {
+                u.set_scheme("https")
+                    .map_err(|_| changed_at("auth.redirect.origin"))?;
+            }
         }
-        if !u.username().is_empty()
-            || u.password().is_some()
-            || ![&self.idm, &self.cas, &self.of, &self.jw]
-                .iter()
-                .any(|base| base.origin() == u.origin())
-        {
-            return Err(changed());
+        if !u.username().is_empty() || u.password().is_some() {
+            return Err(changed_at("auth.redirect.userinfo"));
         }
-        params(&u)?;
+        if ![&self.idm, &self.cas, &self.of, &self.jw]
+            .iter()
+            .any(|base| base.origin() == u.origin())
+        {
+            let stage = match (u.scheme(), u.host_str()) {
+                ("http", Some("of.swu.edu.cn")) => "auth.redirect.http_of",
+                ("http", Some("jw.swu.edu.cn")) => "auth.redirect.http_jw",
+                ("http", Some("uaaap.swu.edu.cn")) => "auth.redirect.http_cas",
+                ("http", Some("idm.swu.edu.cn")) => "auth.redirect.http_idm",
+                (_, Some("of.swu.edu.cn")) => "auth.redirect.port_of",
+                (_, Some("jw.swu.edu.cn")) => "auth.redirect.port_jw",
+                (_, Some("uaaap.swu.edu.cn")) => "auth.redirect.port_cas",
+                (_, Some("idm.swu.edu.cn")) => "auth.redirect.port_idm",
+                (_, Some(h)) if h.ends_with(".swu.edu.cn") => "auth.redirect.host_swu",
+                _ => "auth.redirect.origin",
+            };
+            return Err(changed_at(stage));
+        }
+        params(&u).map_err(|_| changed_at("auth.redirect.dup_param"))?;
         Ok(u)
     }
     pub fn matches(&self, u: &Url, site: &Url, path: &str) -> bool {
@@ -313,6 +331,11 @@ pub(crate) fn authorize_url(sites: &Sites, mut cas: Url) -> Url {
     ]);
     auth
 }
+pub(crate) fn of_next_matches(sites: &Sites, raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .is_some_and(|u| sites.check(&u, &sites.of, "/").is_ok() && u.query().is_none())
+}
 pub(crate) fn issued_ticket(sites: &Sites, u: &Url) -> Result<String> {
     if let Some(ticket) = extract_ticket_landing(sites, u) {
         return Ok(ticket);
@@ -321,7 +344,7 @@ pub(crate) fn issued_ticket(sites: &Sites, u: &Url) -> Result<String> {
         return Err(changed());
     }
     let q = params(u)?;
-    if required(&q, "next")? != sites.of.as_str() {
+    if !of_next_matches(sites, required(&q, "next")?) {
         return Err(changed());
     }
     let ticket = if let Some(frag) = u.fragment() {
@@ -347,20 +370,41 @@ pub(crate) fn issued_ticket(sites: &Sites, u: &Url) -> Result<String> {
     }
     Ok(ticket)
 }
-pub(crate) fn select_identity(html: &str, goto: &str, preferred: Option<&str>) -> Result<Fields> {
+pub(crate) fn has_identity_marker(html: &str) -> bool {
     let doc = Html::parse_document(html);
-    one(&doc, "[name=identityDefault], #identityDefault")?;
-    let form = one(&doc, "form[name=Login]")?;
+    Selector::parse("[name=identityDefault], #identityDefault")
+        .ok()
+        .is_some_and(|sel| doc.select(&sel).next().is_some())
+}
+pub(crate) fn select_identity(
+    sites: &Sites,
+    page: &Url,
+    html: &str,
+    goto: &str,
+    preferred: Option<&str>,
+) -> Result<Fields> {
+    let id_err = || page_changed_at("auth.form.identity_parse");
+    let doc = Html::parse_document(html);
+    let marker =
+        Selector::parse("[name=identityDefault], #identityDefault").map_err(|_| id_err())?;
+    if doc.select(&marker).next().is_none() {
+        return Err(id_err());
+    }
+    let form = one(&doc, "form[name=Login]").map_err(|_| id_err())?;
     if form
         .attr("method")
         .is_some_and(|v| !v.eq_ignore_ascii_case("post"))
-        || form
-            .attr("action")
-            .is_some_and(|v| v != LOGIN && !v.is_empty())
     {
-        return Err(page_changed());
+        return Err(id_err());
     }
-    let selector = Selector::parse("script").map_err(|_| page_changed())?;
+    if let Some(action) = form.attr("action").filter(|v| !v.is_empty()) {
+        let u = page.join(action).map_err(|_| id_err())?;
+        sites.check(&u, &sites.idm, LOGIN).map_err(|_| id_err())?;
+        if u.query().is_some() {
+            return Err(id_err());
+        }
+    }
+    let selector = Selector::parse("script").map_err(|_| id_err())?;
     let mut list = None;
     for script in doc.select(&selector) {
         let js = script.text().collect::<String>();
@@ -375,32 +419,32 @@ pub(crate) fn select_identity(html: &str, goto: &str, preferred: Option<&str>) -
             let rest = js[offset + "defaultCodes".len()..]
                 .trim_start()
                 .strip_prefix('=')
-                .ok_or_else(page_changed)?
+                .ok_or_else(id_err)?
                 .trim_start();
             let quote = rest
                 .chars()
                 .next()
                 .filter(|c| matches!(*c, '\'' | '"'))
-                .ok_or_else(page_changed)?;
-            let (value, _) = rest[1..].split_once(quote).ok_or_else(page_changed)?;
+                .ok_or_else(id_err)?;
+            let (value, _) = rest[1..].split_once(quote).ok_or_else(id_err)?;
             if list.replace(value.to_owned()).is_some() {
-                return Err(page_changed());
+                return Err(id_err());
             }
         }
     }
-    let raw = list.ok_or_else(page_changed)?;
+    let raw = list.ok_or_else(id_err)?;
     let mut choices = Vec::new();
     for item in raw.split(';').filter(|s| !s.trim().is_empty()) {
-        let (code, label) = item.split_once(':').ok_or_else(page_changed)?;
+        let Some((code, label)) = item.split_once(':') else {
+            continue;
+        };
         let code = code.trim();
         if code.is_empty()
             || code.len() > 128
-            || !code
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || code.chars().any(char::is_control)
             || choices.iter().any(|(other, _)| *other == code)
         {
-            return Err(page_changed());
+            return Err(id_err());
         }
         choices.push((code, label.trim()));
     }
@@ -414,31 +458,44 @@ pub(crate) fn select_identity(html: &str, goto: &str, preferred: Option<&str>) -
             .find(|(code, label)| {
                 ["yanjiusheng", "研究生", "硕士", "博士"]
                     .iter()
-                    .any(|k| code.contains(k) || label.contains(k))
+                    .any(|k| code.to_ascii_lowercase().contains(k) || label.contains(k))
             })
             .or_else(|| choices.first())
     }
-    .ok_or_else(page_changed)?
+    .ok_or_else(id_err)?
     .0;
-    let mut fields = Fields::new();
-    let selector = Selector::parse("input[name]").map_err(|_| page_changed())?;
+    let mut fields = Fields::from([
+        ("gotoOnFail".to_owned(), String::new()),
+        ("SunQueryParamsString".to_owned(), String::new()),
+        ("encoded".to_owned(), "true".to_owned()),
+        ("gx_charset".to_owned(), "UTF-8".to_owned()),
+    ]);
+    let mut seen = std::collections::BTreeSet::new();
+    let selector = Selector::parse("input[name]").map_err(|_| id_err())?;
     for input in form.select(&selector) {
-        let name = input.attr("name").ok_or_else(page_changed)?;
-        if !matches!(
-            name,
-            "gotoOnFail" | "SunQueryParamsString" | "encoded" | "gx_charset"
-        ) {
+        let name = input.attr("name").ok_or_else(id_err)?;
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        {
+            return Err(id_err());
+        }
+        let is_hidden = input
+            .attr("type")
+            .is_some_and(|v| v.eq_ignore_ascii_case("hidden"));
+        let is_owned = matches!(name, "IDToken1" | "IDToken2" | "IDToken3" | "goto");
+        if !is_hidden && !is_owned {
             continue;
         }
-        if !input
-            .attr("type")
-            .is_some_and(|v| v.eq_ignore_ascii_case("hidden"))
-            || fields
-                .insert(name.to_owned(), input.attr("value").unwrap_or("").into())
-                .is_some()
-        {
-            return Err(page_changed());
+        if !seen.insert(name) {
+            return Err(id_err());
         }
+        if is_owned {
+            continue;
+        }
+        fields.insert(name.to_owned(), input.attr("value").unwrap_or("").into());
     }
     for (k, v) in [
         ("IDToken1", selected),
@@ -449,4 +506,71 @@ pub(crate) fn select_identity(html: &str, goto: &str, preferred: Option<&str>) -
         fields.insert(k.into(), v.into());
     }
     Ok(fields)
+}
+pub(crate) fn is_jw_login_html(html: &str) -> bool {
+    html.contains("<h5>用户登录</h5>") || html.contains("统一身份认证")
+}
+pub(crate) fn is_jw_perm_error_html(html: &str) -> bool {
+    html.contains("无功能权限")
+}
+pub(crate) fn extract_jw_student_id(html: &str) -> Result<Option<String>> {
+    let doc = Html::parse_document(html);
+    let mut candidates = BTreeSet::new();
+    let collect_text = |el: ElementRef<'_>| -> String {
+        el.text()
+            .collect::<String>()
+            .replace('\u{a0}', " ")
+            .trim()
+            .to_owned()
+    };
+    if let Ok(sel) = Selector::parse("#col_xh p.form-control-static, #col_xh label.control-label") {
+        for el in doc.select(&sel) {
+            let value = collect_text(el);
+            if !value.is_empty() {
+                candidates.insert(value);
+            }
+        }
+    }
+    if let (Ok(group_sel), Ok(label_sel), Ok(static_sel)) = (
+        Selector::parse("div.form-group"),
+        Selector::parse("label"),
+        Selector::parse("p.form-control-static"),
+    ) {
+        for group in doc.select(&group_sel) {
+            let mut labels = group.select(&label_sel);
+            let Some(first_label) = labels.next() else {
+                continue;
+            };
+            let key = collect_text(first_label);
+            let normalized = key
+                .trim_start_matches('*')
+                .trim_end_matches(['：', ':'])
+                .trim();
+            if normalized != "学号" {
+                continue;
+            }
+            let value = group
+                .select(&static_sel)
+                .map(collect_text)
+                .find(|v| !v.is_empty())
+                .or_else(|| labels.map(collect_text).find(|v| !v.is_empty()));
+            if let Some(value) = value {
+                candidates.insert(value);
+            }
+        }
+    }
+    if let Ok(sel) =
+        Selector::parse("input#sessionUserKey[value], input[name=sessionUserKey][value]")
+    {
+        for el in doc.select(&sel) {
+            if let Some(value) = el.attr("value").map(str::trim).filter(|v| !v.is_empty()) {
+                candidates.insert(value.to_owned());
+            }
+        }
+    }
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.into_iter().next()),
+        _ => Err(rejected_at("auth.identity.jw_html_mismatch")),
+    }
 }

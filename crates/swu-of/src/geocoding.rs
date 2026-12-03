@@ -173,6 +173,9 @@ fn building_name(label: &str, bounds: CampusBounds) -> String {
     if let Some(rest) = s.strip_prefix(bounds.district) {
         s = rest.strip_prefix('区').unwrap_or(rest);
     }
+    if let Some(rest) = s.strip_prefix("天生街道") {
+        s = rest;
+    }
     if let Some(after_road) = s.strip_prefix("天生路") {
         let digit_len: usize = after_road
             .chars()
@@ -187,7 +190,7 @@ fn building_name(label: &str, bounds: CampusBounds) -> String {
         }
     }
 
-    if let Some(rest) = s.strip_prefix("西南大学") {
+    while let Some(rest) = s.strip_prefix("西南大学") {
         s = rest;
     }
     let after_open = s
@@ -695,6 +698,16 @@ mod tests {
             building_name("西南大学(荣昌校区)桃园2舍", RONGCHANG_CAMPUS),
             "桃园2舍"
         );
+        assert_eq!(
+            building_name(
+                "重庆市北碚区天生街道西南大学西南大学(北碚校区)梅园3舍",
+                BEIBEI_CAMPUS
+            ),
+            "梅园3舍"
+        );
+        let (_, _, live_tokens) =
+            build_dormitory_queries("重庆市北碚区天生街道西南大学西南大学(北碚校区)梅园3舍");
+        assert_eq!(live_tokens, vec!["梅园三舍", "梅园3舍"]);
 
         let (queries, bounds, tokens) =
             build_dormitory_queries("重庆市北碚区天生路2号西南大学橘园3舍");

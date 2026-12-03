@@ -10,13 +10,16 @@ use url::Url;
 
 pub const DEFAULT_BASE: &str = "https://jw.swu.edu.cn";
 pub type Result<T> = std::result::Result<T, SwuError>;
-fn schema() -> SwuError {
+fn schema_at(stage: &'static str) -> SwuError {
     SwuError::new(
         ErrorCategory::SchemaInvalid,
-        "jw.parse",
+        stage,
         "教务响应格式异常",
         false,
     )
+}
+fn schema() -> SwuError {
+    schema_at("jw.parse")
 }
 fn config() -> SwuError {
     SwuError::new(
@@ -112,6 +115,7 @@ impl JwClient {
             jar.add_cookie_str(&format!("{name}={value}; Path=/"), &base);
         }
         let http = Client::builder()
+            .user_agent(concat!("swu-cli/", env!("CARGO_PKG_VERSION")))
             .cookie_provider(jar)
             .redirect(Policy::none())
             .timeout(timeout)
@@ -119,14 +123,7 @@ impl JwClient {
             .map_err(|_| config())?;
         Ok(Self { http, base })
     }
-    async fn post(&self, path: &str, form: &Form) -> Result<String> {
-        let res = self
-            .http
-            .post(self.base.join(path).map_err(|_| config())?)
-            .form(form)
-            .send()
-            .await
-            .map_err(|_| network())?;
+    async fn read_response(&self, res: reqwest::Response) -> Result<String> {
         if matches!(res.status().as_u16(), 401 | 403) {
             return Err(expired());
         }
@@ -162,8 +159,27 @@ impl JwClient {
         }
         Ok(text)
     }
+    async fn get(&self, path: &str) -> Result<String> {
+        let res = self
+            .http
+            .get(self.base.join(path).map_err(|_| config())?)
+            .send()
+            .await
+            .map_err(|_| network())?;
+        self.read_response(res).await
+    }
+    async fn post(&self, path: &str, form: &Form) -> Result<String> {
+        let res = self
+            .http
+            .post(self.base.join(path).map_err(|_| config())?)
+            .form(form)
+            .send()
+            .await
+            .map_err(|_| network())?;
+        self.read_response(res).await
+    }
     async fn json(&self, path: &str, form: &Form) -> Result<Value> {
-        serde_json::from_str(&self.post(path, form).await?).map_err(|_| schema())
+        serde_json::from_str(&self.post(path, form).await?).map_err(|_| schema_at("jw.parse.json"))
     }
     async fn grid(&self, path: &str, mut form: Form, time: &str) -> Result<Vec<Value>> {
         form.extend([
@@ -208,14 +224,23 @@ impl JwClient {
         Err(schema())
     }
     pub async fn profile(&self) -> Result<Profile> {
-        Profile::parse(
-            &self
-                .json(
-                    "/jwglxt/xsxxxggl/xsxxwh_cxCkDgxsxx.html?gnmkdm=N100801",
-                    &vec![],
-                )
-                .await?,
-        )
+        let data = self
+            .json(
+                "/jwglxt/xsxxxggl/xsxxwh_cxCkDgxsxx.html?gnmkdm=N100801",
+                &vec![],
+            )
+            .await?;
+        let missing_json_identity = data.is_null()
+            || data
+                .as_object()
+                .is_some_and(|map| !map.contains_key("xh") && !map.contains_key("xm"));
+        if missing_json_identity {
+            let html = self
+                .get("/jwglxt/xsxxxggl/xsgrxxwh_cxXsgrxx.html?gnmkdm=N100801")
+                .await?;
+            return Profile::parse_html(&html);
+        }
+        Profile::parse(&data)
     }
     pub async fn calendar(&self) -> Result<Calendar> {
         let raw = self
@@ -236,7 +261,7 @@ impl JwClient {
         Ok(Schedule {
             courses: data["kbList"]
                 .as_array()
-                .ok_or_else(schema)?
+                .ok_or_else(|| schema_at("jw.parse.kblist"))?
                 .iter()
                 .map(Course::parse)
                 .collect::<Result<_>>()?,

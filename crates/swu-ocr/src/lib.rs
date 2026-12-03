@@ -25,17 +25,27 @@ pub fn render_image(bytes: &[u8]) -> Result<String, SwuError> {
     let img = reader
         .decode()
         .map_err(|_| invalid())?
-        .thumbnail(100, 40)
+        .thumbnail(76, 36)
         .to_luma8();
+    let (mut min_luma, mut max_luma) = (255u8, 0u8);
+    for p in img.pixels() {
+        min_luma = min_luma.min(p[0]);
+        max_luma = max_luma.max(p[0]);
+    }
+    let threshold = if max_luma.saturating_sub(min_luma) > 16 {
+        u8::try_from((u16::from(min_luma) + u16::from(max_luma)) / 2).unwrap_or(150)
+    } else {
+        150
+    };
     let mut out = String::new();
     for y in (0..img.height()).step_by(2) {
         for x in 0..img.width() {
-            let top = img.get_pixel(x, y)[0] < 150;
-            let bottom = y + 1 < img.height() && img.get_pixel(x, y + 1)[0] < 150;
+            let top = img.get_pixel(x, y)[0] < threshold;
+            let bottom = y + 1 < img.height() && img.get_pixel(x, y + 1)[0] < threshold;
             out.push(match (top, bottom) {
-                (true, true) => '█',
-                (true, false) => '▀',
-                (false, true) => '▄',
+                (true, true) => '#',
+                (true, false) => '\'',
+                (false, true) => '.',
                 _ => ' ',
             });
         }
@@ -84,8 +94,27 @@ impl CaptchaSolver for PromptSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{GrayImage, ImageFormat, Luma};
+
     #[test]
     fn invalid_image() {
         assert!(render_image(b"bad").is_err());
+    }
+
+    #[test]
+    fn renders_single_width_ascii_within_80_columns() {
+        let mut img = GrayImage::from_pixel(120, 40, Luma([255]));
+        for y in 10..30 {
+            for x in 20..40 {
+                img.put_pixel(x, y, Luma([20]));
+            }
+        }
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let art = render_image(&png).unwrap();
+        assert!(art.is_ascii());
+        assert!(art.contains('#'));
+        assert!(art.lines().all(|line| line.len() <= 76));
     }
 }

@@ -18,21 +18,27 @@ use swu_core::{
 use url::Url;
 
 type Result<T> = std::result::Result<T, SwuError>;
-fn changed() -> SwuError {
+fn changed_at(stage: &'static str) -> SwuError {
     SwuError::new(
         ErrorCategory::OAuthFlowChanged,
-        "auth.redirect",
+        stage,
         "认证流程发生变化，请在学校网页完成登录",
         false,
     )
 }
-fn page_changed() -> SwuError {
+fn changed() -> SwuError {
+    changed_at("auth.redirect")
+}
+fn page_changed_at(stage: &'static str) -> SwuError {
     SwuError::new(
         ErrorCategory::LoginPageChanged,
-        "auth.form",
+        stage,
         "登录表单未通过校验",
         false,
     )
+}
+fn page_changed() -> SwuError {
+    page_changed_at("auth.form.parse")
 }
 fn network() -> SwuError {
     SwuError::new(
@@ -50,13 +56,16 @@ fn captcha() -> SwuError {
         false,
     )
 }
-fn rejected() -> SwuError {
+fn rejected_at(stage: &'static str) -> SwuError {
     SwuError::new(
         ErrorCategory::CredentialRejected,
-        "auth.identity",
+        stage,
         "学校未确认指定账号的身份",
         false,
     )
+}
+fn rejected() -> SwuError {
+    rejected_at("auth.identity")
 }
 fn ticket_error() -> SwuError {
     SwuError::new(
@@ -66,10 +75,10 @@ fn ticket_error() -> SwuError {
         false,
     )
 }
-fn exchange_error() -> SwuError {
+fn exchange_error_at(stage: &'static str) -> SwuError {
     SwuError::new(
         ErrorCategory::TokenExchangeFailed,
-        "auth.exchange",
+        stage,
         "学校未签发办事大厅令牌",
         false,
     )
@@ -99,14 +108,18 @@ async fn bytes(mut response: Response, limit: usize) -> Result<Vec<u8>> {
 }
 fn redirect(sites: &Sites, r: &Response) -> Result<Url> {
     if !matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-        return Err(changed());
+        return Err(changed_at("auth.redirect.status"));
     }
     let raw = r
         .headers()
         .get(LOCATION)
         .and_then(|h| h.to_str().ok())
-        .ok_or_else(changed)?;
-    let resolved = sites.normalize(r.url().join(raw).map_err(|_| changed())?)?;
+        .ok_or_else(|| changed_at("auth.redirect.location"))?;
+    let resolved = sites.normalize(
+        r.url()
+            .join(raw)
+            .map_err(|_| changed_at("auth.redirect.url"))?,
+    )?;
     Ok(resolved)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,6 +160,7 @@ impl UnifiedAuthEngine {
     fn session(&self) -> Result<Session<'_>> {
         let jar = Arc::new(Jar::default());
         let http = Client::builder()
+            .user_agent(concat!("swu-cli/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .cookie_provider(jar.clone())
@@ -216,14 +230,15 @@ impl Session<'_> {
                 || required(&q, "service")? != at(&s.cas, CAS_CALLBACK).as_str()
                 || required(&q, "originalRequestUrl")? != url.as_str()
             {
-                return Err(changed());
+                return Err(changed_at("auth.redirect.start_of_cas"));
             }
             (cas, Some(state))
         } else {
-            s.check(&next, &s.cas, CAS_LOGIN)?;
+            s.check(&next, &s.cas, CAS_LOGIN)
+                .map_err(|_| changed_at("auth.redirect.start_jw_cas"))?;
             let q = params(&next)?;
             if q.len() != 1 || required(&q, "service")? != entry.as_str() {
-                return Err(changed());
+                return Err(changed_at("auth.redirect.start_jw_service"));
             }
             (next, None)
         };
@@ -232,9 +247,10 @@ impl Session<'_> {
             return Ok((redirect(s, &response)?, state, None));
         }
         if response.status().as_u16() != 200 {
-            return Err(changed());
+            return Err(changed_at("auth.redirect.start_cas_status"));
         }
-        let html = String::from_utf8(bytes(response, 2 << 20).await?).map_err(|_| changed())?;
+        let html = String::from_utf8(bytes(response, 2 << 20).await?)
+            .map_err(|_| changed_at("auth.redirect.start_cas_utf8"))?;
         if ![
             "window.location.href = url + 'federalEnable=true';",
             "window.location.href = url + \"federalEnable=true\";",
@@ -242,7 +258,7 @@ impl Session<'_> {
         .iter()
         .any(|marker| html.matches(marker).count() == 1)
         {
-            return Err(changed());
+            return Err(changed_at("auth.redirect.start_federal"));
         }
         let auth = authorize_url(s, cas);
         let dest = redirect(s, &self.get(&auth).await?)?;
@@ -269,9 +285,10 @@ impl Session<'_> {
             return Ok(page);
         }
         if page.status().as_u16() != 200 {
-            return Err(page_changed());
+            return Err(page_changed_at("auth.form.get_status"));
         }
-        let html = String::from_utf8(bytes(page, 2 << 20).await?).map_err(|_| page_changed())?;
+        let html = String::from_utf8(bytes(page, 2 << 20).await?)
+            .map_err(|_| page_changed_at("auth.form.get_utf8"))?;
         let base_form = login_form(s, url, &html, authorize)?;
         self.engine
             .limiter
@@ -320,43 +337,100 @@ impl Session<'_> {
             if matches!(posted.status().as_u16(), 307 | 308) {
                 return Err(changed());
             }
-            if posted.status().as_u16() == 200 {
-                let html =
-                    String::from_utf8(bytes(posted, 2 << 20).await?).map_err(|_| page_changed())?;
-                if ["密码错误", "用户名或密码", "账号或密码", "账户已锁定"]
-                    .iter()
-                    .any(|marker| html.contains(marker))
+            let mut current = posted;
+            let mut current_url = at(&s.idm, LOGIN);
+            let mut left_login = false;
+            for _ in 0..3 {
+                if !matches!(current.status().as_u16(), 301..=303) {
+                    break;
+                }
+                let next_url = redirect(s, &current)?;
+                if !s.matches(&next_url, &s.idm, LOGIN) {
+                    left_login = true;
+                    break;
+                }
+                current_url = next_url;
+                current = self.get(&current_url).await?;
+                if matches!(current.status().as_u16(), 307 | 308) {
+                    return Err(changed());
+                }
+            }
+            if left_login {
+                return Ok(current);
+            }
+            if current.status().as_u16() == 200 {
+                let html = String::from_utf8(bytes(current, 2 << 20).await?)
+                    .map_err(|_| page_changed_at("auth.form.post_utf8"))?;
+                if [
+                    "密码错误",
+                    "用户名或密码",
+                    "账号或密码",
+                    "用户名密码错误",
+                    "账户已锁定",
+                ]
+                .iter()
+                .any(|marker| html.contains(marker))
                 {
                     return Err(rejected());
                 }
-                if html.contains("验证码错误") || html.contains("验证码不正确") {
+                if has_identity_marker(&html) {
+                    let metadata = select_identity(
+                        s,
+                        &current_url,
+                        &html,
+                        required(&fields, "goto")?,
+                        self.engine.preferred_identity.as_deref(),
+                    )?;
+                    let selected = self
+                        .http
+                        .post(at(&s.idm, LOGIN))
+                        .form(&metadata)
+                        .send()
+                        .await
+                        .map_err(|_| network())?;
+                    if !matches!(selected.status().as_u16(), 301..=303) {
+                        return Err(page_changed_at("auth.form.identity_status"));
+                    }
+                    return Ok(selected);
+                }
+                if [
+                    "验证码错误",
+                    "验证码不正确",
+                    "验证码输入不正确",
+                    "validateCode",
+                ]
+                .iter()
+                .any(|marker| html.contains(marker))
+                {
                     if attempt < 2 {
+                        if let Ok(refreshed) = login_form(s, &current_url, &html, authorize) {
+                            encrypted_fields = refreshed.fields;
+                            encrypted_fields.insert(
+                                "IDToken1".into(),
+                                des::encode(&creds.username, &refreshed.random),
+                            );
+                            encrypted_fields.insert(
+                                "IDToken2".into(),
+                                des::encode(creds.password.expose_secret(), &refreshed.random),
+                            );
+                            encrypted_fields.insert("IDToken3".into(), String::new());
+                        }
+                        eprintln!("验证码未通过，正在刷新验证码（第 {}/3 次）...", attempt + 2);
                         continue;
                     }
                     return Err(captcha());
                 }
-                let metadata = select_identity(
-                    &html,
-                    required(&fields, "goto")?,
-                    self.engine.preferred_identity.as_deref(),
-                )?;
-                let selected = self
-                    .http
-                    .post(at(&s.idm, LOGIN))
-                    .form(&metadata)
-                    .send()
-                    .await
-                    .map_err(|_| network())?;
-                if !matches!(selected.status().as_u16(), 301..=303) {
-                    return Err(page_changed());
-                }
-                return Ok(selected);
+                return Err(page_changed_at("auth.form.post_body"));
             }
-            return Ok(posted);
+            return Err(page_changed_at("auth.form.post_status"));
         }
         Err(captcha())
     }
-    async fn login(&self, target: Target, creds: &AccountCredentials) -> Result<Url> {
+    async fn login(
+        &self,
+        target: Target,
+        creds: &AccountCredentials,
+    ) -> Result<(Url, Option<String>)> {
         if creds.username.trim().is_empty() || creds.password.expose_secret().is_empty() {
             return Err(rejected());
         }
@@ -369,21 +443,27 @@ impl Session<'_> {
                 if !callback_seen {
                     return Err(ticket_error());
                 }
-                if issued_ticket(s, &next).is_ok() {
-                    return Ok(next);
-                }
-                let q = params(&next)?;
-                if q.len() != 1
-                    || required(&q, "next")? != s.of.as_str()
-                    || !matches!(next.fragment(), None | Some("/casLogin?from=/appCenter"))
-                {
-                    return Err(ticket_error());
+                let has_ticket = issued_ticket(s, &next).is_ok();
+                if !has_ticket {
+                    let q = params(&next)?;
+                    if q.len() != 1
+                        || !of_next_matches(s, required(&q, "next")?)
+                        || !matches!(next.fragment(), None | Some("/casLogin?from=/appCenter"))
+                    {
+                        return Err(ticket_error());
+                    }
                 }
                 let mut req_url = next.clone();
                 req_url.set_fragment(None);
                 let r = self.get(&req_url).await?;
-                next = redirect(s, &r)?;
-                continue;
+                if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                    next = redirect(s, &r)?;
+                    continue;
+                }
+                if has_ticket && r.status().is_success() {
+                    return Ok((next, None));
+                }
+                return Err(ticket_error());
             }
             if target == Target::Office && extract_ticket_landing(s, &next).is_some() {
                 if !callback_seen {
@@ -391,83 +471,123 @@ impl Session<'_> {
                 }
                 let r = self.get(&next).await?;
                 if matches!(r.status().as_u16(), 200 | 404) {
-                    return Ok(next);
+                    return Ok((next, None));
                 }
                 next = redirect(s, &r)?;
                 continue;
             }
             if next.fragment().is_some() {
-                return Err(changed());
+                return Err(changed_at("auth.redirect.fragment"));
             }
             let r = if s.matches(&next, &s.idm, LOGIN) {
                 if submitted {
-                    return Err(page_changed());
+                    return Err(page_changed_at("auth.form.resubmit"));
                 }
                 submitted = true;
-                self.submit_password(&next, auth.as_ref().ok_or_else(changed)?, creds)
-                    .await?
+                self.submit_password(
+                    &next,
+                    auth.as_ref()
+                        .ok_or_else(|| changed_at("auth.redirect.missing_auth"))?,
+                    creds,
+                )
+                .await?
+            } else if target == Target::Office
+                && callback_seen
+                && s.matches(&next, &s.of, CAS_LOGIN)
+            {
+                self.get(&next).await?
             } else if s.matches(&next, &s.cas, CAS_LOGIN) {
-                let q = params(&next)?;
-                let service = match target {
-                    Target::Office => at(&s.cas, CAS_CALLBACK),
-                    Target::Academic => at(&s.jw, JW_ENTRY),
-                };
-                if required(&q, "service")? != service.as_str() {
-                    return Err(changed());
+                let q = params(&next).map_err(|_| changed_at("auth.redirect.cas_params"))?;
+                let svc_raw =
+                    required(&q, "service").map_err(|_| changed_at("auth.redirect.cas_service"))?;
+                let svc =
+                    Url::parse(svc_raw).map_err(|_| changed_at("auth.redirect.cas_service"))?;
+                match target {
+                    Target::Office => s
+                        .check(&svc, &s.cas, CAS_CALLBACK)
+                        .map_err(|_| changed_at("auth.redirect.cas_service"))?,
+                    Target::Academic => s
+                        .check(&svc, &s.jw, JW_ENTRY)
+                        .map_err(|_| changed_at("auth.redirect.cas_service"))?,
                 }
                 self.get(&next).await?
+            } else if target == Target::Office && s.matches(&next, &s.cas, CAS_AUTH) {
+                let (clean, _) = of_authorize(s, next.clone())
+                    .map_err(|_| changed_at("auth.redirect.cas_auth"))?;
+                self.get(&clean).await?
             } else if target == Target::Office && s.matches(&next, &s.cas, CAS_CALLBACK) {
                 let r = self.get(&next).await?;
                 // SWU's CAS OAuth2 callbackAuthorize returns HTTP 412 with a single ticket query
                 // param; transform it into the federal callback code when no callback was seen yet.
                 if r.status().as_u16() == 412 && !callback_seen {
                     let st = cas_callback_ticket(s, &next).ok_or_else(ticket_error)?;
-                    let state_val = state.as_deref().ok_or_else(changed)?;
+                    let state_val = state
+                        .as_deref()
+                        .ok_or_else(|| changed_at("auth.redirect.missing_state"))?;
                     let transformed = transform_ticket(&st);
                     next = build_of_callback_url(s, &transformed, state_val);
                     continue;
                 }
                 r
             } else if target == Target::Office && s.matches(&next, &s.of, OF_CALLBACK) {
-                let q = params(&next)?;
-                if q.len() != 2 || required(&q, "state")? != state.as_deref().ok_or_else(changed)? {
-                    return Err(changed());
+                let q = params(&next).map_err(|_| changed_at("auth.redirect.of_params"))?;
+                let state_actual =
+                    required(&q, "state").map_err(|_| changed_at("auth.redirect.of_state"))?;
+                if q.len() != 2
+                    || state_actual
+                        != state
+                            .as_deref()
+                            .ok_or_else(|| changed_at("auth.redirect.missing_state"))?
+                {
+                    return Err(changed_at("auth.redirect.of_state"));
                 }
-                required(&q, "code")?;
+                required(&q, "code").map_err(|_| changed_at("auth.redirect.of_code"))?;
                 callback_seen = true;
                 self.get(&next).await?
             } else if target == Target::Academic && s.matches(&next, &s.jw, JW_ENTRY) {
                 let q = params(&next)?;
-                required(&q, "ticket")?;
-                if q.len() != 1 {
-                    return Err(changed());
+                if callback_seen && q.is_empty() {
+                    self.get(&next).await?
+                } else {
+                    required(&q, "ticket").map_err(|_| changed_at("auth.redirect.jw_ticket"))?;
+                    if q.len() != 1 {
+                        return Err(changed_at("auth.redirect.jw_entry"));
+                    }
+                    callback_seen = true;
+                    self.get(&next).await?
                 }
-                callback_seen = true;
-                self.get(&next).await?
             } else if target == Target::Academic
                 && callback_seen
-                && s.matches(&next, &s.jw, JW_HOME)
+                && next.origin() == s.jw.origin()
+                && (s.matches(&next, &s.jw, JW_HOME) || next.path().starts_with("/jwglxt/"))
             {
-                return Ok(next);
+                self.get(&next).await?
             } else if s.matches(&next, &s.idm, AUTHORIZE) {
-                exact_goto(s, next.as_str(), auth.as_ref().ok_or_else(changed)?)?;
+                exact_goto(
+                    s,
+                    next.as_str(),
+                    auth.as_ref()
+                        .ok_or_else(|| changed_at("auth.redirect.missing_auth"))?,
+                )
+                .map_err(|_| changed_at("auth.redirect.goto"))?;
                 self.get(&next).await?
             } else {
-                return Err(changed());
+                return Err(changed_at("auth.redirect.path"));
             };
             if matches!(r.status().as_u16(), 404 | 412) {
                 return Err(ticket_error());
             }
             if target == Target::Academic && callback_seen && r.status().as_u16() == 200 {
-                return Ok(next);
+                let html = String::from_utf8(bytes(r, 2 << 20).await?).ok();
+                return Ok((next, html));
             }
             next = redirect(s, &r)?;
         }
-        Err(changed())
+        Err(changed_at("auth.redirect.limit"))
     }
     async fn office(&self, creds: &AccountCredentials) -> Result<SecretString> {
         let s = &self.engine.sites;
-        let dest = self.login(Target::Office, creds).await?;
+        let (dest, _) = self.login(Target::Office, creds).await?;
         let ticket = issued_ticket(s, &dest)?;
         let response = self
             .http
@@ -477,12 +597,16 @@ impl Session<'_> {
             .await
             .map_err(|_| network())?;
         if response.status().as_u16() != 200 {
-            return Err(exchange_error());
+            return Err(exchange_error_at("auth.exchange.status"));
         }
         let v: Value = serde_json::from_slice(&bytes(response, 1 << 20).await?)
-            .map_err(|_| exchange_error())?;
-        let token = validate_imported_of_token(v["data"].as_str().ok_or_else(exchange_error)?)
-            .map_err(|_| exchange_error())?;
+            .map_err(|_| exchange_error_at("auth.exchange.json"))?;
+        let token = validate_imported_of_token(
+            v["data"]
+                .as_str()
+                .ok_or_else(|| exchange_error_at("auth.exchange.data"))?,
+        )
+        .map_err(|_| exchange_error_at("auth.exchange.token"))?;
         let r = self
             .http
             .get(at(&s.of, "/gateway/fighter-middle/api/auth/user"))
@@ -501,7 +625,7 @@ impl Session<'_> {
         Ok(token)
     }
     async fn academic(&self, creds: &AccountCredentials) -> Result<JwCredential> {
-        self.login(Target::Academic, creds).await?;
+        let (_landing_url, landing_html) = self.login(Target::Academic, creds).await?;
         let url = at(&self.engine.sites.jw, JW_PROFILE);
         let response = self
             .http
@@ -512,31 +636,115 @@ impl Session<'_> {
             .await
             .map_err(|_| network())?;
         if response.status().as_u16() != 200 {
-            return Err(rejected());
+            return Err(rejected_at("auth.identity.jw_status"));
         }
-        let v: Value =
-            serde_json::from_slice(&bytes(response, 1 << 20).await?).map_err(|_| rejected())?;
-        if v["xh"].as_str() != Some(&creds.username) {
-            return Err(rejected());
-        }
-        let cookie = self.jar.cookies(&url).ok_or_else(rejected)?;
-        let mut fields = Fields::new();
-        for pair in cookie.to_str().map_err(|_| rejected())?.split(';') {
-            let (k, v) = pair.trim().split_once('=').ok_or_else(rejected)?;
-            // Keep only application session and load-balancer affinity cookies.
-            if !matches!(k, "JSESSIONID" | "route") {
-                continue;
+        let v: Value = serde_json::from_slice(&bytes(response, 1 << 20).await?)
+            .map_err(|_| rejected_at("auth.identity.jw_json"))?;
+        let mut confirmed = false;
+        match &v {
+            Value::Object(map) => {
+                let xh = match map.get("xh") {
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| t.to_owned())
+                    }
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    _ => None,
+                };
+                if let Some(actual) = xh {
+                    if actual != creds.username {
+                        return Err(rejected_at("auth.identity.jw_xh_mismatch"));
+                    }
+                    confirmed = true;
+                }
             }
-            if v.is_empty() || fields.insert(k.into(), v.into()).is_some() {
-                return Err(rejected());
+            Value::Null => {}
+            _ => return Err(rejected_at("auth.identity.jw_json_type")),
+        }
+        if !confirmed {
+            let html_res = self
+                .http
+                .get(at(&self.engine.sites.jw, JW_PROFILE_HTML))
+                .query(&[("gnmkdm", "N100801")])
+                .send()
+                .await
+                .map_err(|_| network())?;
+            if html_res.status().as_u16() != 200 {
+                return Err(rejected_at("auth.identity.jw_html_status"));
+            }
+            let html = String::from_utf8(bytes(html_res, 2 << 20).await?)
+                .map_err(|_| rejected_at("auth.identity.jw_html_utf8"))?;
+            if is_jw_login_html(&html) {
+                return Err(rejected_at("auth.identity.jw_html_login"));
+            }
+            if is_jw_perm_error_html(&html) {
+                return Err(rejected_at("auth.identity.jw_html_perm"));
+            }
+            if let Some(actual) = extract_jw_student_id(&html)? {
+                if actual != creds.username {
+                    return Err(rejected_at("auth.identity.jw_html_mismatch"));
+                }
+                confirmed = true;
+            }
+        }
+        if !confirmed
+            && let Some(html) = landing_html.as_deref()
+            && !is_jw_login_html(html)
+            && !is_jw_perm_error_html(html)
+            && let Some(actual) = extract_jw_student_id(html)?
+        {
+            if actual != creds.username {
+                return Err(rejected_at("auth.identity.jw_home_mismatch"));
+            }
+            confirmed = true;
+        }
+        if !confirmed {
+            return Err(rejected_at("auth.identity.jw_xh_missing"));
+        }
+        let parse_cookie_pairs = |target: &Url| -> Result<Vec<(String, String)>> {
+            let Some(raw) = self.jar.cookies(target) else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            for pair in raw
+                .to_str()
+                .map_err(|_| rejected_at("auth.identity.jw_cookie_utf8"))?
+                .split(';')
+            {
+                let (k, v) = pair
+                    .trim()
+                    .split_once('=')
+                    .ok_or_else(|| rejected_at("auth.identity.jw_cookie_parse"))?;
+                if !matches!(k, "JSESSIONID" | "route") {
+                    continue;
+                }
+                if v.is_empty() {
+                    return Err(rejected_at("auth.identity.jw_cookie_empty"));
+                }
+                out.push((k.into(), v.into()));
+            }
+            Ok(out)
+        };
+        let root_pairs = parse_cookie_pairs(&self.engine.sites.jw)?;
+        let app_pairs = parse_cookie_pairs(&url)?;
+        if app_pairs.is_empty() {
+            return Err(rejected_at("auth.identity.jw_cookie_missing"));
+        }
+        let mut fields = Fields::new();
+        for (k, v) in &app_pairs {
+            // Prefer cookies scoped specifically under /jwglxt over root-path cookies.
+            let is_app_scoped = !root_pairs.iter().any(|(rk, rv)| rk == k && rv == v);
+            if is_app_scoped || !fields.contains_key(k) {
+                fields.insert(k.clone(), v.clone());
             }
         }
         if !fields.contains_key("JSESSIONID") {
-            return Err(rejected());
+            return Err(rejected_at("auth.identity.jw_cookie_jsessionid"));
         }
         Ok(JwCredential {
             cookies_json: SecretString::new(
-                serde_json::to_string(&fields).map_err(|_| rejected())?,
+                serde_json::to_string(&fields)
+                    .map_err(|_| rejected_at("auth.identity.jw_cookie_json"))?,
             ),
             student_id: Some(creds.username.clone()),
         })

@@ -2,7 +2,7 @@ mod login;
 use crate::args::*;
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, Read},
+    io::{self, BufRead, Read, Write},
     time::Duration,
 };
 use swu_core::*;
@@ -13,6 +13,28 @@ use swu_store::LocalStore;
 type Result<T> = std::result::Result<T, SwuError>;
 pub fn bad(msg: &'static str) -> SwuError {
     SwuError::new(ErrorCategory::ConfigError, "cli", msg, false)
+}
+pub(super) fn prompt_line(prompt: &str, err_msg: &'static str) -> Result<String> {
+    let mut err = io::stderr().lock();
+    write!(err, "{prompt}").map_err(|_| bad(err_msg))?;
+    err.flush().map_err(|_| bad(err_msg))?;
+    drop(err);
+    let mut buf = String::new();
+    let size = io::stdin()
+        .lock()
+        .take(513)
+        .read_line(&mut buf)
+        .map_err(|_| bad(err_msg))?;
+    if size > 512 {
+        return Err(bad(err_msg));
+    }
+    Ok(buf.trim().to_owned())
+}
+pub(super) fn prompt_secret(prompt: &str, err_msg: &'static str) -> Result<String> {
+    let config = rpassword::ConfigBuilder::new()
+        .output_writer(io::stderr())
+        .build();
+    rpassword::prompt_password_with_config(prompt, config).map_err(|_| bad(err_msg))
 }
 fn missing() -> SwuError {
     SwuError::new(
@@ -71,8 +93,7 @@ impl Context<'_> {
                 }
                 buf.trim_end_matches(['\r', '\n']).to_string()
             } else {
-                rpassword::prompt_password(prompt)
-                    .map_err(|_| bad("无法读取终端凭据，请使用 --from-stdin"))?
+                prompt_secret(prompt, "无法读取终端凭据，请使用 --from-stdin")?
             };
             match domain {
                 Target::Of => {
@@ -128,23 +149,17 @@ impl Context<'_> {
                 drop(guard);
                 result["of"] = match self.store.load_of(self.account)? {
                     None => json!("no_session"),
-                    Some(c) => value(
-                        OfClient::new(c.token, self.timeout)?
-                            .profile()
-                            .await
-                            .map(|_| "ok")
-                            .map_err(|e| e.category),
-                    )?,
+                    Some(c) => match OfClient::new(c.token, self.timeout)?.profile().await {
+                        Ok(_) => json!("ok"),
+                        Err(e) => value(e.category)?,
+                    },
                 };
                 result["jw"] = match self.store.load_jw(self.account)? {
                     None => json!("no_session"),
-                    Some(c) => value(
-                        JwClient::new(&c, self.timeout)?
-                            .profile()
-                            .await
-                            .map(|_| "ok")
-                            .map_err(|e| e.category),
-                    )?,
+                    Some(c) => match JwClient::new(&c, self.timeout)?.profile().await {
+                        Ok(_) => json!("ok"),
+                        Err(e) => value(e.category)?,
+                    },
                 };
                 Ok(result)
             }

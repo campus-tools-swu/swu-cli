@@ -1,4 +1,4 @@
-use super::{Result, schema};
+use super::{Result, schema, schema_at};
 use jiff::civil::Date;
 use regex::Regex;
 use serde::Serialize;
@@ -41,6 +41,75 @@ impl Profile {
             major: field(row, &["zszyh_id", "zyh_id"]),
             class_name: field(row, &["bh_id"]),
             status: field(row, &["xjztdm"]),
+        })
+    }
+    pub(crate) fn parse_html(html: &str) -> Result<Self> {
+        if html.contains("无功能权限") {
+            return Err(schema());
+        }
+        let tag_pat = Regex::new(r"<[^>]*>").map_err(|_| schema())?;
+        let decode = |raw: &str| -> String {
+            tag_pat
+                .replace_all(raw, "")
+                .replace("&nbsp;", " ")
+                .replace('\u{a0}', " ")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .trim()
+                .to_owned()
+        };
+        let mut by_col: BTreeMap<String, String> = BTreeMap::new();
+        let col_pat = Regex::new(
+            r#"(?is)id\s*=\s*["'](col_[a-z0-9_]+)["'][^>]*>\s*<(?:p|label)\b[^>]*>(.*?)</(?:p|label)>"#,
+        )
+        .map_err(|_| schema())?;
+        for cap in col_pat.captures_iter(html) {
+            let val = decode(&cap[2]);
+            if !val.is_empty() {
+                by_col.entry(cap[1].to_ascii_lowercase()).or_insert(val);
+            }
+        }
+        let mut by_label: BTreeMap<String, String> = BTreeMap::new();
+        let pair_pat = Regex::new(
+            r#"(?is)<label\b[^>]*>(.*?)</label>\s*<div\b[^>]*>\s*<(?:p|label)\b[^>]*>(.*?)</(?:p|label)>"#,
+        )
+        .map_err(|_| schema())?;
+        for cap in pair_pat.captures_iter(html) {
+            let key = decode(&cap[1])
+                .trim_start_matches('*')
+                .trim_end_matches(['：', ':'])
+                .trim()
+                .to_owned();
+            let val = decode(&cap[2]);
+            if !key.is_empty() && !val.is_empty() {
+                by_label.entry(key).or_insert(val);
+            }
+        }
+        let pick = |cols: &[&str], labels: &[&str]| -> String {
+            cols.iter()
+                .find_map(|k| by_col.get(*k))
+                .or_else(|| labels.iter().find_map(|k| by_label.get(*k)))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let student_id = pick(&["col_xh"], &["学号"]);
+        let name = pick(&["col_xm"], &["姓名"]);
+        if student_id.is_empty() || name.is_empty() {
+            return Err(schema());
+        }
+        Ok(Self {
+            student_id,
+            name,
+            college: pick(&["col_zsjg_id", "col_jg_id"], &["学院名称", "学院"]),
+            major: pick(
+                &["col_zszyh_id", "col_zyh_id", "col_zy_id"],
+                &["专业名称", "专业"],
+            ),
+            class_name: pick(&["col_bh_id"], &["班级名称", "班级"]),
+            status: pick(&["col_xjztdm"], &["学籍状态"]),
         })
     }
 }
@@ -110,43 +179,83 @@ impl Schedule {
     }
 }
 fn ranges(s: &str, max: u8) -> Result<Vec<u8>> {
+    let token_pat = Regex::new(
+        r"(?u)(单|双)?\s*第?\s*(\d+)\s*[周节]?(?:\s*[-~～—–至]\s*第?\s*(\d+)\s*[周节]?)?(?:\s*[（(]\s*([^）)]*)\s*[）)])?(?:\s*(单|双)\s*[周节]?)?",
+    )
+    .map_err(|_| schema())?;
     let mut found = BTreeSet::new();
-    for part in s.split([',', '，', '、']) {
-        let part = part.trim();
-        let parity = if part.contains('单') {
-            Some(1)
-        } else if part.contains('双') {
-            Some(0)
-        } else {
-            None
-        };
-        let range = part
-            .trim_end_matches(['周', '(', ')', '（', '）', '单', '双', '节'])
-            .trim();
-        let (lo, hi) = range.split_once('-').unwrap_or((range, range));
-        let lo = lo.trim().parse::<u8>().map_err(|_| schema())?;
-        let hi = hi.trim().parse::<u8>().map_err(|_| schema())?;
-        if lo == 0 || hi > max || hi < lo {
+    for raw_part in s.split([',', '，', '、', ';', '；']) {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let mut last_end = 0;
+        let mut matched_any = false;
+        for cap in token_pat.captures_iter(part) {
+            let whole = cap.get(0).ok_or_else(schema)?;
+            if !part[last_end..whole.start()].trim().is_empty() {
+                return Err(schema());
+            }
+            last_end = whole.end();
+            matched_any = true;
+            let lo = cap[2].parse::<u8>().map_err(|_| schema())?;
+            let hi = match cap.get(3) {
+                Some(m) => m.as_str().parse::<u8>().map_err(|_| schema())?,
+                None => lo,
+            };
+            if lo == 0 || hi > max || hi < lo {
+                return Err(schema());
+            }
+            let note = cap
+                .get(1)
+                .or_else(|| cap.get(4))
+                .or_else(|| cap.get(5))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            let parity = if note.contains('单') {
+                Some(1)
+            } else if note.contains('双') {
+                Some(0)
+            } else {
+                None
+            };
+            found.extend((lo..=hi).filter(|n| parity.is_none_or(|p| n % 2 == p)));
+        }
+        if !matched_any || !part[last_end..].trim().is_empty() {
             return Err(schema());
         }
-        found.extend((lo..=hi).filter(|n| parity.is_none_or(|p| n % 2 == p)));
+    }
+    if found.is_empty() {
+        return Err(schema());
     }
     Ok(found.into_iter().collect())
 }
 impl Course {
     pub(crate) fn parse(row: &Value) -> Result<Self> {
-        let weekday = required(row, &["xqj"])?.parse().map_err(|_| schema())?;
+        let weekday = required(row, &["xqj"])
+            .map_err(|_| schema_at("jw.parse.weekday_missing"))?
+            .parse()
+            .map_err(|_| schema_at("jw.parse.weekday"))?;
         if !(1..=7).contains(&weekday) {
-            return Err(schema());
+            return Err(schema_at("jw.parse.weekday_range"));
         }
         Ok(Self {
             course_id: field(row, &["kch_id", "kch"]),
-            title: required(row, &["kcmc"])?,
+            title: required(row, &["kcmc"]).map_err(|_| schema_at("jw.parse.title"))?,
             teacher: field(row, &["xm"]),
             place: field(row, &["cdmc"]),
             weekday,
-            sessions: ranges(&required(row, &["jc", "jcs"])?, 24)?,
-            weeks: ranges(&required(row, &["zcd"])?, 64)?,
+            sessions: ranges(
+                &required(row, &["jc", "jcs"])
+                    .map_err(|_| schema_at("jw.parse.sessions_missing"))?,
+                24,
+            )
+            .map_err(|_| schema_at("jw.parse.sessions"))?,
+            weeks: ranges(
+                &required(row, &["zcd"]).map_err(|_| schema_at("jw.parse.weeks_missing"))?,
+                64,
+            )
+            .map_err(|_| schema_at("jw.parse.weeks"))?,
         })
     }
 }

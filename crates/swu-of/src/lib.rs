@@ -81,6 +81,7 @@ impl OfClient {
             header::HeaderValue::from_str(token.expose_secret()).map_err(|_| config())?;
         token.set_sensitive(true);
         let http = Client::builder()
+            .user_agent(concat!("swu-cli/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(timeout)
@@ -126,17 +127,31 @@ impl OfClient {
             return Err(net());
         }
         if !status.is_success() {
-            return Err(schema(stage));
+            return Err(schema(if stage == "leave" {
+                "leave.status"
+            } else {
+                stage
+            }));
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| net())? {
             if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
-                return Err(schema(stage));
+                return Err(schema(if stage == "leave" {
+                    "leave.size"
+                } else {
+                    stage
+                }));
             }
             bytes.extend_from_slice(&chunk);
         }
-        let value: Value = serde_json::from_slice(&bytes).map_err(|_| schema(stage))?;
-        if let Some(code) = value.get("code") {
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            schema(if stage == "leave" {
+                "leave.json"
+            } else {
+                stage
+            })
+        })?;
+        if let Some(code) = value.get("code").filter(|v| !v.is_null()) {
             let code = code
                 .as_str()
                 .map(str::to_owned)
@@ -146,11 +161,21 @@ impl OfClient {
             match code.as_str() {
                 "401" | "403" => return Err(expired()),
                 "0" | "200" | "20000" | "00000" | "success" | "ok" | "true" => {}
-                _ => return Err(schema(stage)),
+                _ => {
+                    return Err(schema(if stage == "leave" {
+                        "leave.code"
+                    } else {
+                        stage
+                    }));
+                }
             }
         }
         if value.get("success") == Some(&Value::Bool(false)) {
-            return Err(schema(stage));
+            return Err(schema(if stage == "leave" {
+                "leave.success_false"
+            } else {
+                stage
+            }));
         }
         Ok(value)
     }
@@ -193,12 +218,12 @@ impl OfClient {
                 .get(endpoint.clone())
                 .query(&[("pageNum", page), ("pageSize", 100)]);
             let v = self.request(req, "leave").await?;
-            let page = records(&v, "leave")?;
+            let page = records(&v, "leave.records")?;
             if page.is_empty() {
                 return Ok(leaves);
             }
             if page.len() > 100 {
-                return Err(schema("leave"));
+                return Err(schema("leave.page_size"));
             }
             for item in page {
                 let record = LeaveRecord::parse(item)?;

@@ -342,7 +342,7 @@ async fn dorm_coordinates_record_and_fallback_to_history() {
 async fn malformed_leave_and_identity_mismatch_fail_closed() {
     let server = MockServer::start().await;
     profile(&server).await;
-    leaves(&server, json!([{"lcztmc":"future-enum"}])).await;
+    leaves(&server, json!([{"lcztmc":" 已同意"}])).await;
     let client = client(&server);
     let err = CheckinService::new(&client, "different")
         .probe(Some(coords()))

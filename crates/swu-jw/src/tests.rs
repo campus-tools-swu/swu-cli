@@ -174,3 +174,97 @@ async fn grid_accepts_rows_alias_and_zero_total_page() {
     assert_eq!(grades.courses[0].title, "高数");
     assert!(jw.exams(2026, 1).await.unwrap().is_empty());
 }
+#[tokio::test]
+async fn profile_falls_back_to_html_when_json_returns_null() {
+    let (server, jw) = client().await;
+    Mock::given(method("POST"))
+        .and(path("/jwglxt/xsxxxggl/xsxxwh_cxCkDgxsxx.html"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("null"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/jwglxt/xsxxxggl/xsgrxxwh_cxXsgrxx.html"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"
+            <div class="form-group">
+              <label class="col-sm-4 control-label"><span class="red">*</span>学号：</label>
+              <div class="col-sm-8" id="col_xh"><p class="form-control-static">222026000000001</p></div>
+            </div>
+            <div class="form-group">
+              <label class="col-sm-4 control-label">姓名：</label>
+              <div class="col-sm-8" id="col_xm"><p class="form-control-static">张三</p></div>
+            </div>
+            <div class="form-group">
+              <label class="col-sm-4 control-label">学院名称：</label>
+              <div class="col-sm-8"><label class="control-label">计算机与信息科学学院</label></div>
+            </div>
+            <div class="form-group">
+              <label class="col-sm-4 control-label">专业名称：</label>
+              <div class="col-sm-8"><p class="form-control-static">软件工程</p></div>
+            </div>
+            <div class="form-group">
+              <label class="col-sm-4 control-label">班级名称：</label>
+              <div class="col-sm-8"><p class="form-control-static">软工1班</p></div>
+            </div>
+            <div class="form-group">
+              <label class="col-sm-4 control-label">学籍状态：</label>
+              <div class="col-sm-8"><p class="form-control-static">在籍</p></div>
+            </div>
+            "#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let profile = jw.profile().await.unwrap();
+    assert_eq!(profile.student_id, "222026000000001");
+    assert_eq!(profile.name, "张三");
+    assert_eq!(profile.college, "计算机与信息科学学院");
+    assert_eq!(profile.major, "软件工程");
+    assert_eq!(profile.class_name, "软工1班");
+    assert_eq!(profile.status, "在籍");
+    assert_eq!(
+        Profile::parse_html(r#"<p class="error_title">无功能权限</p>"#)
+            .unwrap_err()
+            .category,
+        ErrorCategory::SchemaInvalid
+    );
+    assert_eq!(
+        Profile::parse_html("<div>empty</div>")
+            .unwrap_err()
+            .category,
+        ErrorCategory::SchemaInvalid
+    );
+}
+#[tokio::test]
+async fn schedule_parses_real_swu_week_and_session_range_variants() {
+    let (server, jw) = client().await;
+    Mock::given(method("POST"))
+        .and(path("/jwglxt/kbcx/xskbcx_cxXsKb.html"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kbList": [
+                {"kcmc": "高数", "zcd": "第2-4周(单),6周-8周(双),", "xqj": "1", "jc": "第1-2节"},
+                {"kcmc": "线代", "zcd": "3~5周;7周 9-10周", "xqj": "3", "jc": "3-4节(10:30-12:10)"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    let schedule = jw.schedule(2026, 1).await.unwrap();
+    assert_eq!(schedule.courses.len(), 2);
+    assert_eq!(schedule.courses[0].weeks, [3, 6, 8]);
+    assert_eq!(schedule.courses[0].sessions, [1, 2]);
+    assert_eq!(schedule.courses[1].weeks, [3, 4, 5, 7, 9, 10]);
+    assert_eq!(schedule.courses[1].sessions, [3, 4]);
+    let (bad_server, bad_jw) = client().await;
+    Mock::given(method("POST"))
+        .and(path("/jwglxt/kbcx/xskbcx_cxXsKb.html"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kbList": [{"kcmc": "高数", "zcd": "bad 1-2周", "xqj": "1", "jc": "1-2节"}]
+        })))
+        .mount(&bad_server)
+        .await;
+    assert_eq!(
+        bad_jw.schedule(2026, 1).await.unwrap_err().category,
+        ErrorCategory::SchemaInvalid
+    );
+}

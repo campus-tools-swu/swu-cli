@@ -1,4 +1,4 @@
-use super::{Context, Result, bad, jw, missing};
+use super::{Context, Result, bad, jw, missing, prompt_line, prompt_secret};
 use crate::args::{Jw, Target};
 use serde_json::{Value, json};
 use std::{
@@ -8,7 +8,14 @@ use std::{
 use swu_auth::UnifiedAuthEngine;
 use swu_core::*;
 use swu_jw::JwClient;
-use swu_store::{DailyRateLimiter, EnvironmentAccounts, OsAccounts};
+use swu_store::{EnvironmentAccounts, OsAccounts};
+
+struct NoopRateLimiter;
+impl AuthRateLimiter for NoopRateLimiter {
+    fn check_and_record(&self, _username_hash: &str) -> Result<()> {
+        Ok(())
+    }
+}
 
 fn interactive() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
@@ -26,7 +33,7 @@ impl Context<'_> {
     pub(super) fn auth_engine(&self) -> Result<UnifiedAuthEngine> {
         UnifiedAuthEngine::new(
             Arc::new(swu_ocr::PromptSolver),
-            Arc::new(DailyRateLimiter::new(self.root)),
+            Arc::new(NoopRateLimiter),
             self.timeout,
         )
     }
@@ -67,11 +74,9 @@ impl Context<'_> {
             let username = if let Some(id) = expected {
                 id.to_owned()
             } else {
-                rpassword::prompt_password("学校统一认证账号（隐藏输入）：")
-                    .map_err(|_| bad("读取学校账号失败"))?
+                prompt_line("学校统一认证账号（学号）：", "读取学校账号失败")?
             };
-            let password = rpassword::prompt_password("学校统一认证密码（隐藏输入）：")
-                .map_err(|_| bad("读取密码失败"))?;
+            let password = prompt_secret("学校统一认证密码（隐藏输入）：", "读取密码失败")?;
             AccountCredentials {
                 username,
                 password: password.into(),
@@ -197,5 +202,13 @@ mod tests {
             ctx.check_identity("2026000001").unwrap_err().category,
             ErrorCategory::CredentialRejected
         );
+    }
+
+    #[test]
+    fn interactive_login_has_no_local_daily_quota() {
+        let limiter = NoopRateLimiter;
+        for _ in 0..10 {
+            assert!(limiter.check_and_record("0").is_ok());
+        }
     }
 }

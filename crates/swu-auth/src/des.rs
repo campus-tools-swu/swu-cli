@@ -132,4 +132,12 @@ fn matches_protocol_vectors() {
     assert_eq!(encode("ab", "k"), "D0F829120AB59836");
     assert_eq!(encode("测试用户", "a1b2c3d4e5"), "CB8B40AEAEFA7599");
     assert_eq!(encode("🍎", ""), "D83CDF4E00000000");
+    assert_eq!(
+        encode("202200000000000", "U3RdpqBs+10nBCL9une8nQ=="),
+        "25096AB8A147F30F58FBDD94A5E9ECE458FBDD94A5E9ECE4E9424322C7CF8A92"
+    );
+    assert_eq!(
+        encode("P@ssw0rd!1234", "U3RdpqBs+10nBCL9une8nQ=="),
+        "2D2F25661B2A0719C8D7AB4F01C9945ACA52D1CC0BC3ACE2C2A0F1DC563E740C"
+    );
 }

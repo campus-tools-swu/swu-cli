@@ -1,8 +1,8 @@
 [package]
 name="swu-cli"
 description="西南大学校园服务命令行客户端"
-repository="https://github.com/Maximora-byte/swu-cli"
-homepage="https://github.com/Maximora-byte/swu-cli"
+repository="https://github.com/matchallcode/swu-cli"
+homepage="https://github.com/matchallcode/swu-cli"
 version.workspace=true
 edition.workspace=true
 license.workspace=true

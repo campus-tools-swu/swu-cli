@@ -15,7 +15,7 @@ swu jw schedule --today
 
 登录时在交互终端按提示人工输入验证码（单次登录最多允许 3 次验证码尝试）。`--target of` 用于办事大厅，`--target all`（默认）用于两个域。如需使用已取得的本人会话，运行 `swu auth import-token` 或 `swu auth import-jw`（支持 `--from-stdin` 从标准输入读取一行），在隐藏输入提示中提供对应凭据。`swu auth status` 显示当前配置的本地缓存状态，`swu auth logout` 清除所选配置的办事大厅与教务会话。
 
-发布流程为 Windows、macOS 和 Linux musl 的 x86_64、ARM64 生成归档。选择操作系统与处理器匹配的文件，使用同一版本的 `SHA256SUMS` 核对 SHA-256，然后将解压后的 `swu` 或 `swu.exe` 放入 PATH。发布附件还包括 Shell 和 PowerShell 安装脚本、Homebrew formula 与 Scoop manifest。[校验与打包](docs/release.md) · [版本与附件](https://github.com/Maximora-byte/swu-cli/releases)
+发布流程为 Windows、macOS 和 Linux musl 的 x86_64、ARM64 生成归档。选择操作系统与处理器匹配的文件，使用同一版本的 `SHA256SUMS` 核对 SHA-256，然后将解压后的 `swu` 或 `swu.exe` 放入 PATH。发布附件还包括 Shell 和 PowerShell 安装脚本、Homebrew formula 与 Scoop manifest。[校验与打包](docs/release.md) · [版本与附件](https://github.com/matchallcode/swu-cli/releases)
 
 ## 常用命令
 

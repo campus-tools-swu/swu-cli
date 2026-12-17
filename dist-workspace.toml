@@ -7,7 +7,7 @@ installers = ["shell", "powershell", "homebrew"]
 targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 checksum = "sha256"
 include = ["THIRD_PARTY_NOTICES.md", "docs", "templates"]
-pr-run-mode = "upload"
+pr-run-mode = "skip"
 
 [dist.github-custom-runners]
 aarch64-pc-windows-msvc = { runner = "windows-11-arm", host = "aarch64-pc-windows-msvc" }

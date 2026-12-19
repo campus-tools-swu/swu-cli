@@ -95,6 +95,9 @@ jobs:
         with:
           components: clippy
       - uses: swatinem/rust-cache@v2
+        # The Windows worker retains Cargo downloads locally. Remote cache cleanup and
+        # upload exceeded the job timeout after the test suite had passed.
+        if: runner.os != 'Windows' || runner.environment != 'self-hosted'
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test

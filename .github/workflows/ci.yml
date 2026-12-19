@@ -89,6 +89,16 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
+        if: runner.os != 'Windows' || runner.environment != 'self-hosted'
+        with:
+          persist-credentials: false
+      - name: Fetch the commit archive through the GitHub API
+        if: runner.os == 'Windows' && runner.environment == 'self-hosted'
+        uses: actions/checkout@v4
+        # Git HTTPS is unreliable on this worker. Exclude Git from PATH only for
+        # checkout so the action uses its REST archive fallback for the same SHA.
+        env:
+          PATH: 'C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0'
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable

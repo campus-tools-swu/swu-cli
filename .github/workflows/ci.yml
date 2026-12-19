@@ -36,8 +36,13 @@ jobs:
   linux:
     name: Linux test & audit
     if: github.event_name != 'pull_request' || github.event.action != 'labeled'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: >-
+      ${{ fromJSON((vars.MINI_CI_DISABLED != 'true' && github.repository_owner_id == '219795206' &&
+          github.actor_id == '219795206' && github.triggering_actor == 'matchallcode' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) &&
+          format('["self-hosted","mini-swu-cli-{0}-{1}-linux"]', github.run_id, github.run_attempt) ||
+          '["ubuntu-latest"]') }}
+    timeout-minutes: 35
     concurrency:
       group: ci-linux-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}

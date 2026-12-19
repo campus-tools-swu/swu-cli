@@ -71,17 +71,18 @@ jobs:
   cross-os:
     name: Cross-OS test (${{ matrix.os }})
     if: >-
-      startsWith(github.ref, 'refs/tags/') ||
-      (github.event_name == 'workflow_dispatch' && inputs.cross_os) ||
-      (github.event_name == 'pull_request' && (
-        (github.event.action == 'labeled' && github.event.label.name == 'run-cross-os') ||
-        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-cross-os'))
-      ))
+      (vars.MINI_CI_DISABLED != 'true' && github.repository_owner_id == '219795206' && github.actor_id == '219795206' && github.triggering_actor == 'matchallcode' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || github.event.action != 'labeled')) ||
+      (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.cross_os) || (github.event_name == 'pull_request' && ( (github.event.action == 'labeled' && github.event.label.name == 'run-cross-os') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-cross-os')) )))
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        os: >-
+          ${{ fromJSON((startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.cross_os) || (github.event_name == 'pull_request' && ( (github.event.action == 'labeled' && github.event.label.name == 'run-cross-os') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-cross-os')) ))) && '["windows-latest","macos-latest"]' || '["macos-latest"]') }}
+    runs-on: >-
+      ${{ fromJSON((vars.MINI_CI_DISABLED != 'true' && github.repository_owner_id == '219795206' && github.actor_id == '219795206' && github.triggering_actor == 'matchallcode' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) &&
+          (matrix.os == 'macos-latest' && format('["self-hosted","native-swu-cli-{0}-{1}-mac"]', github.run_id, github.run_attempt) ||
+           (vars.WINDOWS_CI_READY == 'true' && format('["self-hosted","native-swu-cli-{0}-{1}-win"]', github.run_id, github.run_attempt))) ||
+          format('["{0}"]', matrix.os)) }}
     timeout-minutes: 20
     concurrency:
       group: ci-cross-os-${{ matrix.os }}-${{ github.event.pull_request.number || github.ref }}

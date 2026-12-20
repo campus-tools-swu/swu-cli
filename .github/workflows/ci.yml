@@ -101,6 +101,14 @@ jobs:
           PATH: 'C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0'
         with:
           persist-credentials: false
+      - name: Reuse rustup installed for the Windows runner account
+        if: runner.os == 'Windows' && runner.environment == 'self-hosted'
+        shell: powershell
+        run: |
+          $bin = Join-Path $env:USERPROFILE '.cargo\bin'
+          if (Test-Path -LiteralPath (Join-Path $bin 'rustup.exe') -PathType Leaf) {
+            $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

@@ -131,7 +131,16 @@ pub(crate) fn remove(path: &Path) -> Result<(), SwuError> {
     Ok(())
 }
 
-pub(crate) struct Guard(#[allow(dead_code)] File);
+pub(crate) struct Guard(File);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // A concurrent spawn can briefly retain a duplicate descriptor on Unix.
+        // Release the lock with the guard instead of waiting for the last close.
+        let _ = self.0.unlock();
+    }
+}
+
 impl swu_core::RuntimeLockGuard for Guard {}
 pub(crate) fn lock(path: &Path, blocking: bool) -> Result<Guard, SwuError> {
     let failure = || error(ErrorCategory::LockError, "无法访问运行锁");
@@ -147,4 +156,27 @@ pub(crate) fn lock(path: &Path, blocking: bool) -> Result<Guard, SwuError> {
         })?;
     }
     Ok(Guard(file))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_guard_unlocks_even_with_a_duplicate_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.lock");
+        for blocking in [false, true] {
+            let guard = lock(&path, blocking).unwrap();
+            // Model a concurrent process spawn retaining the same open file description.
+            let duplicate = guard.0.try_clone().unwrap();
+            assert!(matches!(lock(&path, false), Err(e) if e.category == ErrorCategory::LockBusy));
+            drop(guard);
+
+            let next = lock(&path, false).unwrap();
+            drop(duplicate);
+            assert!(matches!(lock(&path, false), Err(e) if e.category == ErrorCategory::LockBusy));
+            drop(next);
+        }
+    }
 }

@@ -4,6 +4,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 pub(crate) fn field(row: &Value, keys: &[&str]) -> String {
     keys.iter()
@@ -179,10 +180,14 @@ impl Schedule {
     }
 }
 fn ranges(s: &str, max: u8) -> Result<Vec<u8>> {
-    let token_pat = Regex::new(
-        r"(?u)(单|双)?\s*第?\s*(\d+)\s*[周节]?(?:\s*[-~～—–至]\s*第?\s*(\d+)\s*[周节]?)?(?:\s*[（(]\s*([^）)]*)\s*[）)])?(?:\s*(单|双)\s*[周节]?)?",
-    )
-    .map_err(|_| schema())?;
+    static TOKEN_PATTERN: LazyLock<std::result::Result<Regex, regex::Error>> = LazyLock::new(
+        || {
+            Regex::new(
+                r"(?u)(单|双)?\s*第?\s*(\d+)\s*[周节]?(?:\s*[-~～—–至]\s*第?\s*(\d+)\s*[周节]?)?(?:\s*[（(]\s*([^）)]*)\s*[）)])?(?:\s*(单|双)\s*[周节]?)?",
+            )
+        },
+    );
+    let token_pat = TOKEN_PATTERN.as_ref().map_err(|_| schema())?;
     let mut found = BTreeSet::new();
     for raw_part in s.split([',', '，', '、', ';', '；']) {
         let part = raw_part.trim();

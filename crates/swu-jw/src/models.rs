@@ -338,7 +338,11 @@ impl CreditGroup {
                 }
             }
         }
-        result.weighted_gpa = (denominator > 0.0).then(|| points / denominator);
+        result.weighted_gpa = if denominator > 0.0 {
+            Some(points / denominator)
+        } else {
+            None
+        };
         result
     }
 }

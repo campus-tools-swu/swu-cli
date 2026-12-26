@@ -284,3 +284,10 @@ fn schedule_range_limits_stay_independent_across_rows() {
     row["zcd"] = json!("25周");
     assert_eq!(Course::parse(&row).unwrap().weeks, [25]);
 }
+
+#[test]
+fn gpa_is_absent_without_counted_credits() {
+    assert_eq!(Credits::from_grades(&[]).total.weighted_gpa, None);
+    let grade = Grade::parse(&json!({"kcmc":"课程","cj":"85","xf":0,"jd":3.5})).unwrap();
+    assert_eq!(Credits::from_grades(&[grade]).total.weighted_gpa, None);
+}

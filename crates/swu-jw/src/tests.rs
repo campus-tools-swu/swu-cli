@@ -268,3 +268,26 @@ async fn schedule_parses_real_swu_week_and_session_range_variants() {
         ErrorCategory::SchemaInvalid
     );
 }
+
+#[test]
+fn schedule_range_limits_stay_independent_across_rows() {
+    let mut row = json!({"kcmc":"算法","xqj":"2","jc":"第23至24节","zcd":"第61～64周（双）"});
+    let course = Course::parse(&row).unwrap();
+    assert_eq!(course.sessions, [23, 24]);
+    assert_eq!(course.weeks, [62, 64]);
+
+    row["jc"] = json!("25节");
+    assert_eq!(Course::parse(&row).unwrap_err().stage, "jw.parse.sessions");
+    row["jc"] = json!("1-2节");
+    row["zcd"] = json!("65周");
+    assert_eq!(Course::parse(&row).unwrap_err().stage, "jw.parse.weeks");
+    row["zcd"] = json!("25周");
+    assert_eq!(Course::parse(&row).unwrap().weeks, [25]);
+}
+
+#[test]
+fn gpa_is_absent_without_counted_credits() {
+    assert_eq!(Credits::from_grades(&[]).total.weighted_gpa, None);
+    let grade = Grade::parse(&json!({"kcmc":"课程","cj":"85","xf":0,"jd":3.5})).unwrap();
+    assert_eq!(Credits::from_grades(&[grade]).total.weighted_gpa, None);
+}
